@@ -1,0 +1,57 @@
+# Dad Bot
+
+A tiny WhatsApp bot that auto-replies **"Good Morning Papa"** to my dad whenever he sends me a "good morning" message — in any language, spelling, or emoji — so he never feels left on read.
+
+Runs on a free GCP VM, classifies messages with Gemini (falls back to regex if Gemini is down), and stays within WhatsApp's "Linked Devices" flow so my phone can be offline.
+
+## Stack
+
+- **Node.js 20** + [`whatsapp-web.js`](https://github.com/pedroslopez/whatsapp-web.js) (drives headless Chrome to WhatsApp Web)
+- **Google Chrome stable** (not Ubuntu's snap chromium — it's slow and buggy with Puppeteer)
+- **Gemini 2.5 Flash Lite** via [`@google/genai`](https://www.npmjs.com/package/@google/genai) for intent classification; Unicode-aware regex as fallback
+- **systemd** for auto-restart + cgroup memory caps (`MemoryMax=900M`)
+- **GCP e2-micro** (Always Free, Ubuntu 22.04) — $0/month
+
+## Features
+
+- Catches any greeting form: `good morning`, `gooood morning`, `gm`, `subh prabhat`, `सुप्रभात`, `☀️`, `morning!`, etc.
+- One reply per day per chat (timezone-aware)
+- Self-testing mode: bot can also monitor your own self-chat for testing without affecting dad's chat
+- Self-loop guard prevents the bot from replying to its own reply
+- Graceful degradation: Gemini rate limit or outage → regex keeps the bot alive
+
+## Quick start (local)
+
+```bash
+cp config.example.json config.json     # fill in dadNumber, replyMessage, geminiApiKey
+npm install
+npm start                                # scan QR on first run to link WhatsApp
+```
+
+## Deploying
+
+See **[HANDOFF.md](./HANDOFF.md)** for the full setup walkthrough: GCP VM creation, SSH keys, systemd unit, memory tuning, WhatsApp session migration, and a case-study of every bug hit along the way (apt lock collisions, Chrome profile singletons, Puppeteer `--single-process` crashes, WhatsApp's LID vs @c.us chat ID quirk).
+
+## Config
+
+```jsonc
+{
+  "dadNumber": "15551234567",           // full international, digits only
+  "testNumber": "15557654321",          // optional, your own for self-testing
+  "replyMessage": "Good Morning Papa",
+  "timezone": "Asia/Kolkata",           // IANA tz for "today" rollover
+  "replyOncePerDay": true,
+  "geminiApiKey": "AIza...",            // omit to force regex-only
+  "geminiModel": "gemini-2.5-flash-lite"
+}
+```
+
+## Caveats
+
+- `whatsapp-web.js` drives WhatsApp Web, which technically violates WhatsApp's ToS. Risk on a light personal-use bot that replies ≤1 time per day is low but non-zero.
+- Don't link a business-critical WhatsApp number.
+- The e2-micro VM has 1 GB RAM — 2 GB swapfile + systemd memory caps handle Chromium's footprint, but there's not much headroom.
+
+## License
+
+Personal project. Use as inspiration, not as a drop-in dependency for your production WhatsApp.

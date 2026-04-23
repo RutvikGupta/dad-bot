@@ -1,0 +1,30 @@
+[Unit]
+Description=WhatsApp Good Morning Bot
+After=network-online.target
+Wants=network-online.target
+# If the bot fails to start 5 times in 5 min, give up (prevents WhatsApp auth hammering)
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=botuser
+WorkingDirectory=/opt/whatsapp-bot
+Environment=NODE_ENV=production
+Environment=PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
+Environment=PUPPETEER_EXECUTABLE_PATH=/usr/bin/google-chrome-stable
+ExecStart=/usr/bin/node /opt/whatsapp-bot/bot.js
+Restart=on-failure
+RestartSec=15s
+StandardOutput=journal
+StandardError=journal
+# Memory caps for 1 GB free-tier VM:
+#   MemoryHigh = soft throttle — kernel reclaims aggressively above this
+#   MemoryMax  = hard cap — cgroup OOM-kills the service if exceeded, then Restart= brings it back
+MemoryHigh=700M
+MemoryMax=900M
+MemorySwapMax=1G
+OOMPolicy=kill
+
+[Install]
+WantedBy=multi-user.target

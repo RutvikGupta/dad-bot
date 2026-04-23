@@ -1,0 +1,11 @@
+services:
+  bot:
+    build: .
+    image: whatsapp-goodmorning-bot
+    container_name: whatsapp-goodmorning-bot
+    restart: unless-stopped
+    volumes:
+      - ./data:/data
+    stdin_open: true
+    tty: true
+    mem_limit: 1g

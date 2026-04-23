@@ -1,0 +1,9 @@
+node_modules/
+config.json
+state.json
+.wwebjs_auth/
+.wwebjs_cache/
+*.log
+.DS_Store
+.env
+qr.png

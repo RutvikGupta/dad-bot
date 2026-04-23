@@ -1,0 +1,18 @@
+{
+  "name": "whatsapp-goodmorning-bot",
+  "version": "1.0.0",
+  "description": "Auto-reply 'good morning' to dad when he sends 'good morning'",
+  "main": "bot.js",
+  "scripts": {
+    "start": "node bot.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@google/genai": "^1.50.1",
+    "qrcode": "^1.5.4",
+    "qrcode-terminal": "^0.12.0",
+    "whatsapp-web.js": "^1.26.0"
+  }
+}
