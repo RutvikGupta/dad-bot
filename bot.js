@@ -114,6 +114,31 @@ function localDateStr() {
   }).format(new Date());
 }
 
+// Delay the reply by a random 2–15 min so it doesn't read as an instant auto-reply.
+const MIN_DELAY_MS = 2 * 60 * 1000;
+const MAX_DELAY_MS = 15 * 60 * 1000;
+
+function randomDelayMs() {
+  return MIN_DELAY_MS + Math.floor(Math.random() * (MAX_DELAY_MS - MIN_DELAY_MS + 1));
+}
+
+// Vary casing and occasionally append "!" so the reply isn't byte-identical day to day.
+function randomizeReply(message) {
+  const styles = [
+    (s) => s.toLowerCase(),                                       // good morning papa
+    (s) => s,                                                     // Good Morning Papa (as configured)
+    (s) => s.charAt(0).toUpperCase() + s.slice(1).toLowerCase(),  // Good morning papa
+  ];
+  let out = styles[Math.floor(Math.random() * styles.length)](message);
+  if (Math.random() < 1 / 3) out += '!';
+  return out;
+}
+
+// For the self-loop guard: ignore casing and trailing "!" since randomizeReply varies both.
+function normalizeForEcho(s) {
+  return (s || '').trim().toLowerCase().replace(/!+$/, '');
+}
+
 const lowMemoryMode = process.env.LOW_MEMORY === '1' || config.lowMemory === true;
 
 const client = new Client({
@@ -177,7 +202,8 @@ async function handleCandidate(message, { viaSelf }) {
 
   // Self-loop guard: skip the bot's own reply echoes. Previously the once-per-day guard caught this,
   // but self-chat now bypasses once-per-day so we need explicit protection.
-  if (message.fromMe && (message.body || '').trim() === config.replyMessage.trim()) {
+  // normalizeForEcho() ignores casing and trailing "!" since randomizeReply varies both.
+  if (message.fromMe && normalizeForEcho(message.body) === normalizeForEcho(config.replyMessage)) {
     console.log(`[echo] skipping own reply in ${chatId}`);
     return;
   }
@@ -203,18 +229,31 @@ async function handleCandidate(message, { viaSelf }) {
         console.log(`[${today}] Race: already replied in ${chatId} today; skipping.`);
         return;
       }
+      // Claim today's slot before releasing the in-flight lock and before the timer fires,
+      // so a second incoming "good morning" during the delay doesn't schedule a duplicate.
       recordReply(chatId, today);
     }
 
-    if (viaSelf) {
-      const chat = await client.getChatById(chatId);
-      await chat.sendMessage(config.replyMessage);
-    } else {
-      await message.reply(config.replyMessage);
-    }
-    console.log(`[${new Date().toISOString()}] Replied "${config.replyMessage}" to ${chatId}.`);
+    const delayMs = randomDelayMs();
+    const replyText = randomizeReply(config.replyMessage);
+    const sendAt = new Date(Date.now() + delayMs);
+    console.log(`[scheduled] ${chatId}: reply "${replyText}" at ${sendAt.toISOString()} (in ${(delayMs / 60000).toFixed(1)} min)`);
+
+    setTimeout(async () => {
+      try {
+        if (viaSelf) {
+          const chat = await client.getChatById(chatId);
+          await chat.sendMessage(replyText);
+        } else {
+          await message.reply(replyText);
+        }
+        console.log(`[${new Date().toISOString()}] Replied "${replyText}" to ${chatId}.`);
+      } catch (err) {
+        console.error('Failed to send delayed reply:', err);
+      }
+    }, delayMs);
   } catch (err) {
-    console.error('Failed to reply:', err);
+    console.error('Failed to schedule reply:', err);
   } finally {
     inFlight = false;
   }
