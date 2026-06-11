@@ -8,3 +8,6 @@ state.json
 .env
 qr.png
 .heartbeat
+# Local-only operational notes (real IP / personal GCP account) — never commit
+DEPLOYMENT.local.md
+*.local.md

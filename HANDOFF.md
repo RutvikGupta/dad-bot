@@ -6,6 +6,24 @@ A personal WhatsApp bot that auto-replies **"Good Morning Papa"** when my dad se
 
 ---
 
+## Latest iteration — June 2026
+
+**Incident: the bot went silently dead for ~2 days.** Last successful reply was Jun 9; it was discovered dead on Jun 11. Root cause: the headless-Chrome footprint grew over multi-day uptime until the 1 GB VM went into an **OOM/swap thrash**. Critically, the process didn't *crash* — it **hung alive-but-frozen**, so systemd's `Restart=on-failure` (which only fires on process *exit*) never recovered it. The box was so starved that even `sshd` couldn't complete a connection. The original `MemoryMax=900M` was ≈ the whole 958 MB box, so the **host** thrashed before the cgroup could ever OOM-kill the service.
+
+**Fix: layered self-healing supervision** (committed; deployed and verified on the VM):
+
+1. **Self-heal the failure** — `whatsapp-bot.service`: `Restart=always` + `MemoryMax` lowered 900M→**800M** (`MemoryHigh` 700M→650M). A memory balloon now becomes a clean cgroup OOM-kill + restart instead of a host-wide hang, and the OS keeps enough RAM to stay reachable.
+2. **Bound the leak** — `whatsapp-bot-restart.timer`: restarts the bot daily at **14:00 UTC** (deliberately clear of the ~00:00–03:00 UTC India-morning greeting window) so Chrome never runs long enough to thrash.
+3. **Catch true hangs** — `whatsapp-bot-watchdog.timer` (every 2 min) runs `deploy/check-heartbeat.sh`: the bot writes a `.heartbeat` file every 60 s; if it goes stale >5 min (event-loop frozen) OR the unit gave up after `StartLimitBurst`, the watchdog `reset-failed`s and restarts it. This closes the exact "alive but frozen" gap that `Restart=` can't see.
+4. **Code-level hang fix** — `bot.js`: the Gemini classify call is now bounded by a timeout (`GEMINI_TIMEOUT_MS`, default 10 s). A hung request previously could wedge the single in-flight lock and silently drop *all* messages; on timeout it now falls back to regex.
+
+**Also in this iteration:**
+- **Instant self-chat replies.** The 2–15 min randomized reply delay (added earlier to look less bot-like) made testing painful. The self/test chat now replies **immediately**; only real chats (dad) keep the random delay.
+
+**Hosting note:** Vercel was considered and rejected — it's serverless and cannot run a 24/7 persistent headless-Chrome + WhatsApp-Web WebSocket. This bot needs an always-on host. The current GCP e2-micro is the right *kind* of platform; the only meaningful migration would be to the Oracle ARM free tier (24 GB RAM) if memory pressure ever returns.
+
+---
+
 ## What it does
 
 - **Watches my WhatsApp** for incoming messages from dad's number
@@ -42,7 +60,7 @@ Bot:  (fresh day → replies) → "Good Morning Papa"
 | **Host** | GCP e2-micro (Always Free, us-central1-a) | 1 vCPU shared, 1 GB RAM, 30 GB disk, $0/mo forever |
 | **OS** | Ubuntu 22.04 LTS | Google's default image, widely documented, good Chrome support |
 | **Linked auth** | WhatsApp Linked Devices (QR scan once, session persisted) | My phone can be offline; bot stays logged in |
-| **Supervision** | 2 GB swapfile + cgroup `MemoryMax=900M` | Chrome + Node stays comfortably under the free-tier 1 GB RAM |
+| **Supervision** | systemd `Restart=always` + cgroup `MemoryMax=800M` + 2 GB swap + nightly-restart & heartbeat-watchdog timers | Self-healing: OOM-kill→restart, daily leak-bounding, and hang detection (see June 2026 iteration) |
 
 **Total monthly cost:** **$0.** Always Free compute + ~30 Gemini calls/month well under the free quota.
 
@@ -97,9 +115,11 @@ Bot:  (fresh day → replies) → "Good Morning Papa"
                               │
                               ▼
                  systemd (whatsapp-bot.service)
-                   • Auto-restart on crash
-                   • MemoryMax=900M, MemoryHigh=700M
+                   • Restart=always (+ cgroup OOM-kill)
+                   • MemoryMax=800M, MemoryHigh=650M
                    • 2 GB swap backing
+                   • watchdog.timer  → restart if frozen
+                   • restart.timer   → nightly recycle (14:00 UTC)
                               │
                               ▼
                      Ubuntu 22.04 on GCP e2-micro
@@ -145,18 +165,29 @@ Dad's chat is capped at one reply per day (in his timezone, `Asia/Kolkata`). My 
 
 My own number is set as `testNumber` in config. The bot listens to `message_create` events for outgoing messages whose `from` (chat identifier) equals my self-chat. I send "good morning" variations in WhatsApp's "Message Yourself" chat and the bot replies in that same chat — no risk of accidentally triggering dad's chat.
 
-### Memory safety
+### Supervision & memory safety
+
+Steady state is ~550 MB. The supervision is layered so the bot self-heals from both crashes *and* hangs (see the June 2026 iteration for why the original setup silently died):
 
 ```
-MemoryHigh=700M    # soft throttle — kernel reclaims aggressively
-MemoryMax=900M     # hard cap — cgroup OOM-kills the service
-MemorySwapMax=1G   # cap swap so runaway doesn't thrash disk
+# whatsapp-bot.service
+Restart=always     # recover crashes AND clean exits (was on-failure)
+MemoryHigh=650M    # soft throttle — kernel reclaims aggressively
+MemoryMax=800M     # hard cap — cgroup OOM-kills the service, then Restart= revives it.
+                   #   Kept < 958M total RAM so the HOST stays reachable when the bot balloons.
+MemorySwapMax=1G   # cap swap so a runaway doesn't thrash disk
 OOMPolicy=kill     # on cgroup OOM, kill & let systemd restart
-StartLimitBurst=5  # stop restarting after 5 failures in 5min
-                   #   (protects WhatsApp auth from hammering)
+StartLimitBurst=5  # stop restarting after 5 failures in 5min (anti auth-hammer);
+                   #   the watchdog reset-faileds past this, so it can't permanently kill the bot
 ```
 
-Steady state is ~550 MB, so there's ~350 MB headroom before the soft throttle kicks in and ~550 MB before kill.
+Two timers back this up:
+- **`whatsapp-bot-restart.timer`** — nightly `systemctl restart` at 14:00 UTC. Bounds the slow Chrome leak before it ever reaches the cap. `Persistent=true` so a missed run (box off) fires on next boot.
+- **`whatsapp-bot-watchdog.timer`** — every 2 min runs `deploy/check-heartbeat.sh`, which restarts the bot if the `.heartbeat` file (written every 60 s by `bot.js`) is stale >5 min, or if the unit is inactive/failed. This catches event-loop freezes that `Restart=` is blind to (the process is alive, just not doing anything).
+
+### Reply timing
+
+To avoid reading as an instant auto-reply, real replies are delayed a **random 2–15 min** and the reply text's casing is varied per send (`good morning papa` / `Good Morning Papa` / occasional trailing `!`). **Exception:** the self/test chat replies **instantly** (`delayMs = 0`) so testing isn't blocked by the delay. The self-loop echo guard normalizes casing and trailing `!` so the bot still recognizes its own varied replies.
 
 ### Self-loop prevention
 
@@ -263,6 +294,12 @@ client.on('message_create', (message) => {
 
 Switched from regex-only to Gemini-primary with regex fallback. Tested the API against 30 sample strings (tmp `test-gemini-classifier.js`). Discovered the free-tier cap (10 RPM for `gemini-2.5-flash-lite`) but for a bot that processes 1–5 messages/day it's effectively unlimited.
 
+### 10. The silent death (June 2026) — hang, not crash
+
+After ~7 weeks of running fine, the bot went dead for ~2 days with no alert. The lesson: **`Restart=on-failure` only catches processes that exit.** Chrome's memory crept up over multi-day uptime until the 1 GB box hit OOM/swap thrash and the process *froze* — alive but doing nothing — so systemd never restarted it, and `sshd` was too starved to even let me in. Diagnosis was forced through the GCP API instead of SSH: the instance showed `RUNNING` with port 22 accepting TCP but never returning an SSH banner — the textbook signature of a host thrashing in swap.
+
+**Recovery:** `gcloud compute instances reset` (hard reboot) — the WhatsApp session survived, no re-link needed. **Permanent fix:** the layered supervision in the "Latest iteration" section above. The key insight for future me: on a memory-tight box, design so a balloon becomes a *clean kill* (cgroup `MemoryMax` well below total RAM + `Restart=always`) and add an external **liveness watchdog** for freezes — never rely on crash-detection alone.
+
 ---
 
 ## File layout
@@ -284,9 +321,14 @@ Switched from regex-only to Gemini-primary with regex fallback. Tested the API a
 ├── docker-compose.yml              # (unused; alternate local-run path)
 ├── fly.toml                        # (vestigial; we chose GCP, not Fly)
 └── deploy/
-    ├── setup-vm.sh                 # idempotent VM bootstrap (apt, chrome, node, swap, user)
-    ├── whatsapp-bot.service        # systemd unit with memory caps
-    └── keepalive.sh                # (Oracle-only; unused on GCP)
+    ├── setup-vm.sh                      # idempotent VM bootstrap (apt, chrome, node, swap, user)
+    ├── whatsapp-bot.service             # systemd unit: Restart=always, MemoryMax=800M
+    ├── whatsapp-bot-restart.service     # oneshot: systemctl restart whatsapp-bot
+    ├── whatsapp-bot-restart.timer       # nightly recycle at 14:00 UTC (bounds Chrome leak)
+    ├── whatsapp-bot-watchdog.service    # oneshot: runs check-heartbeat.sh
+    ├── whatsapp-bot-watchdog.timer      # every 2 min liveness check
+    ├── check-heartbeat.sh               # restarts bot if .heartbeat stale or unit down
+    └── keepalive.sh                     # (Oracle-only; unused on GCP)
 ```
 
 ### Key code sections in `bot.js`
@@ -379,10 +421,20 @@ sudo systemctl start whatsapp-bot
 
 ```bash
 sudo systemctl status whatsapp-bot | grep Memory
-# Should show: Memory: ~550M (high: 700.0M max: 900.0M swap max: 1.0G available: ~150M)
+# Should show: Memory: ~550M (high: 650.0M max: 800.0M swap max: 1.0G available: ~250M)
 
 sudo cat /sys/fs/cgroup/system.slice/whatsapp-bot.service/memory.current
 ```
+
+### Check supervision (timers + watchdog)
+
+```bash
+systemctl list-timers 'whatsapp-bot-*'        # next/last run of restart + watchdog timers
+sudo journalctl -t wa-watchdog -n 20          # watchdog actions are logged here
+stat -c %y /opt/whatsapp-bot/.heartbeat       # should update every ~60s while healthy
+```
+
+If you change a unit/timer file, redeploy it to `/etc/systemd/system/`, then `sudo systemctl daemon-reload`. The watchdog script lives at `/opt/whatsapp-bot/check-heartbeat.sh` (root-owned, `chmod 755`).
 
 ---
 
@@ -435,7 +487,7 @@ Accepted false positives (bounded by once-per-day cap): `tomorrow morning let's 
 - **WhatsApp ToS.** `whatsapp-web.js` drives WhatsApp Web, which technically violates WhatsApp's Terms of Service. Risk on a light personal-use bot that replies ≤1 time per day is low but non-zero. Don't link a business-critical WhatsApp number.
 - **Linked Devices session expiry.** If I don't use WhatsApp on my phone for ~30 days, WhatsApp auto-unlinks all devices. Bot will need re-linking via QR.
 - **Gemini free-tier quota.** 10 RPM / 1500 per day for `gemini-2.5-flash-lite`. Well beyond what dad's messages will ever consume, but documented for future me.
-- **e2-micro memory headroom is tight.** 550 MB steady + 350 MB headroom. Any chromium leak could OOM-kill. Systemd + 15s restart delay + 5-burst cap handle this gracefully.
+- **e2-micro memory headroom is tight.** 550 MB steady on a 958 MB box. A slow Chrome leak over days *did* take it down once (June 2026) — and as a silent *hang*, not a clean crash, so the old `Restart=on-failure` missed it entirely. Now mitigated by `Restart=always` + `MemoryMax=800M` (clean OOM-kill) + nightly recycle + heartbeat watchdog. If memory pressure ever returns despite this, the real fix is migrating to the Oracle ARM free tier (24 GB RAM).
 - **Billing lock-in.** Always Free stays free as long as you stay within quotas. One accidental VM spin-up in a non-free region would start billing. The bot is configured to stay in us-central1-a which is always-free-eligible.
 
 ---
@@ -449,7 +501,7 @@ If you're an AI agent asked to make changes here:
 3. **Config contains a secret** (`geminiApiKey`). Don't commit it, don't log it, don't share it in Slack messages. Config file is `chmod 600` on the VM.
 4. **Session data lives in `.wwebjs_auth/`.** Don't delete unless you intend to re-link WhatsApp. The session is tied to a single WhatsApp account; a second bot instance using the same session will be kicked out.
 5. **Test in self-chat first.** The bot monitors both dad's chat (production) and my self-chat (test mode, no once-per-day cap). Self-chat is for verifying behavior. Dad's chat is real.
-6. **Memory is the main constraint.** 900 MB hard cap. If you add a feature, benchmark memory before deploying.
+6. **Memory is the main constraint.** 800 MB hard cap on a 958 MB box. If you add a feature, benchmark memory before deploying. A leak here doesn't just crash — it can *hang* the whole VM (see case study #10), so the supervision (Restart=always + nightly restart + heartbeat watchdog) matters; don't remove it.
 7. **Date handling is timezone-sensitive.** Dad is in India, I'm in Toronto. The once-per-day boundary is Asia/Kolkata midnight (dad's day), not mine.
 8. **Fallback matters.** When Gemini fails (rate limit, network, 503), the regex takes over. Don't break that path by accident.
 
