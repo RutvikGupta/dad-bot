@@ -1,0 +1,12 @@
+[Unit]
+Description=Restart the WhatsApp bot daily to bound Chrome memory growth
+
+[Timer]
+# 14:00 UTC. The VM runs on UTC and systemd 249 has no per-timer timezone support, so this is UTC.
+# Chosen to stay far from the dad's-morning greeting window (~00:00-03:00 UTC = India morning),
+# so the ~90s reconnect after a restart never overlaps an expected "good morning".
+OnCalendar=*-*-* 14:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

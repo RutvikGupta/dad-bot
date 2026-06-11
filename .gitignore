@@ -7,3 +7,4 @@ state.json
 .DS_Store
 .env
 qr.png
+.heartbeat

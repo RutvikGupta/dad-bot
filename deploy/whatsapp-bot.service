@@ -2,7 +2,9 @@
 Description=WhatsApp Good Morning Bot
 After=network-online.target
 Wants=network-online.target
-# If the bot fails to start 5 times in 5 min, give up (prevents WhatsApp auth hammering)
+# If the bot fails to start 5 times in 5 min, give up (prevents WhatsApp auth hammering).
+# The watchdog timer (whatsapp-bot-watchdog) will reset-failed + restart it later, so this
+# back-off can't permanently kill the bot — it just slows a genuine crash-loop.
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
@@ -14,15 +16,20 @@ Environment=NODE_ENV=production
 Environment=PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
 Environment=PUPPETEER_EXECUTABLE_PATH=/usr/bin/google-chrome-stable
 ExecStart=/usr/bin/node /opt/whatsapp-bot/bot.js
-Restart=on-failure
+# Restart=always (not on-failure): also recover clean exits, and pair with the cgroup OOM-kill below
+# so a memory balloon becomes a self-healing restart instead of a host-wide swap-thrash that hangs
+# the process alive-but-dead (the original silent-death failure mode).
+Restart=always
 RestartSec=15s
 StandardOutput=journal
 StandardError=journal
-# Memory caps for 1 GB free-tier VM:
+# Memory caps for the 1 GB free-tier VM (958 MB usable):
 #   MemoryHigh = soft throttle — kernel reclaims aggressively above this
 #   MemoryMax  = hard cap — cgroup OOM-kills the service if exceeded, then Restart= brings it back
-MemoryHigh=700M
-MemoryMax=900M
+# Kept well below total RAM (was 900M ~= whole box, so the HOST thrashed before the cgroup ever acted
+# and even sshd became unresponsive). 800M leaves headroom for the OS so the box stays reachable.
+MemoryHigh=650M
+MemoryMax=800M
 MemorySwapMax=1G
 OOMPolicy=kill
 

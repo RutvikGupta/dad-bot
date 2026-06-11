@@ -1,0 +1,7 @@
+[Unit]
+Description=WhatsApp bot liveness watchdog (restarts the bot if frozen or down)
+
+[Service]
+Type=oneshot
+# Runs as root (no User=) so it can restart the whatsapp-bot service.
+ExecStart=/opt/whatsapp-bot/check-heartbeat.sh

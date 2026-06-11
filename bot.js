@@ -8,6 +8,7 @@ const path = require('path');
 const CONFIG_PATH = process.env.CONFIG_PATH || path.join(__dirname, 'config.json');
 const STATE_PATH = process.env.STATE_PATH || path.join(__dirname, 'state.json');
 const SESSION_PATH = process.env.SESSION_PATH || path.join(__dirname, '.wwebjs_auth');
+const HEARTBEAT_PATH = process.env.HEARTBEAT_PATH || path.join(__dirname, '.heartbeat');
 
 if (!fs.existsSync(CONFIG_PATH)) {
   console.error(`Missing config at ${CONFIG_PATH}. Copy config.example.json to config.json and fill it in.`);
@@ -46,14 +47,32 @@ if (geminiApiKey) {
   }
 }
 
+// A hung Gemini request would otherwise wedge the bot forever (the single in-flight lock never
+// releases), so every classify call is bounded. On timeout we reject and fall back to regex.
+const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || config.geminiTimeoutMs || 10000);
+
+function withTimeout(promise, ms, label) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (err) => { clearTimeout(timer); reject(err); },
+    );
+  });
+}
+
 const CLASSIFY_PROMPT = 'Classify this WhatsApp message. Answer with exactly one word: YES if the message is a "good morning" greeting (in any language — English like "good morning", "gooood morning", "gm", "morning"; Hindi transliterated like "subh prabhat", "suprabhat"; Hindi in Devanagari like "सुप्रभात"; or sunrise/sun emojis used as a morning greeting). Answer NO otherwise. Reply with only YES or NO, nothing else.\n\nMessage:';
 
 async function classifyWithGemini(body) {
-  const resp = await geminiClient.models.generateContent({
-    model: geminiModel,
-    contents: `${CLASSIFY_PROMPT} ${body}`,
-    config: { maxOutputTokens: 4, temperature: 0 },
-  });
+  const resp = await withTimeout(
+    geminiClient.models.generateContent({
+      model: geminiModel,
+      contents: `${CLASSIFY_PROMPT} ${body}`,
+      config: { maxOutputTokens: 4, temperature: 0 },
+    }),
+    GEMINI_TIMEOUT_MS,
+    'Gemini classify',
+  );
   const answer = (resp.text || '').trim().toUpperCase();
   return { answer, isYes: answer.startsWith('Y') };
 }
@@ -102,6 +121,17 @@ function recordReply(chatId, today) {
   const state = loadState();
   state.lastReplyByChat[chatId] = today;
   saveState(state);
+}
+
+// Liveness heartbeat: an external systemd watchdog restarts the bot if this file goes stale,
+// which catches event-loop freezes (e.g. the OOM/swap thrash that silently wedged the box before
+// — the process stays alive so systemd's Restart= never fires, but the interval below stops ticking).
+function writeHeartbeat() {
+  try {
+    fs.writeFileSync(HEARTBEAT_PATH, String(Date.now()));
+  } catch (err) {
+    console.warn('Could not write heartbeat:', err.message);
+  }
 }
 
 function localDateStr() {
@@ -184,6 +214,7 @@ client.on('auth_failure', (msg) => {
 
 client.on('ready', () => {
   console.log(`Bot ready. Monitoring chats: ${[...monitoredChats].join(', ')}. replyOncePerDay=${replyOncePerDay}.`);
+  writeHeartbeat();
 });
 
 client.on('disconnected', (reason) => {
@@ -234,10 +265,16 @@ async function handleCandidate(message, { viaSelf }) {
       recordReply(chatId, today);
     }
 
-    const delayMs = randomDelayMs();
+    // The test/self-chat is the testing surface — reply instantly so iteration isn't blocked by the
+    // 2–15 min human-like delay. Real chats (e.g. dad) keep the randomized delay to look less bot-like.
+    const delayMs = isTestChat ? 0 : randomDelayMs();
     const replyText = randomizeReply(config.replyMessage);
-    const sendAt = new Date(Date.now() + delayMs);
-    console.log(`[scheduled] ${chatId}: reply "${replyText}" at ${sendAt.toISOString()} (in ${(delayMs / 60000).toFixed(1)} min)`);
+    if (isTestChat) {
+      console.log(`[test] ${chatId}: replying "${replyText}" immediately (no delay).`);
+    } else {
+      const sendAt = new Date(Date.now() + delayMs);
+      console.log(`[scheduled] ${chatId}: reply "${replyText}" at ${sendAt.toISOString()} (in ${(delayMs / 60000).toFixed(1)} min)`);
+    }
 
     setTimeout(async () => {
       try {
@@ -277,5 +314,10 @@ process.on('SIGTERM', async () => {
   try { await client.destroy(); } catch {}
   process.exit(0);
 });
+
+// Write a heartbeat immediately (so a fresh process clears any stale file before the watchdog's
+// grace period ends) and then every 60s. If the event loop freezes, this stops and the file ages out.
+writeHeartbeat();
+setInterval(writeHeartbeat, 60 * 1000);
 
 client.initialize();
