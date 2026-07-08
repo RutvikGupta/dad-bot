@@ -183,7 +183,9 @@ StartLimitBurst=5  # stop restarting after 5 failures in 5min (anti auth-hammer)
 
 Two timers back this up:
 - **`whatsapp-bot-restart.timer`** — nightly `systemctl restart` at 14:00 UTC. Bounds the slow Chrome leak before it ever reaches the cap. `Persistent=true` so a missed run (box off) fires on next boot.
-- **`whatsapp-bot-watchdog.timer`** — every 2 min runs `deploy/check-heartbeat.sh`, which restarts the bot if the `.heartbeat` file (written every 60 s by `bot.js`) is stale >5 min, or if the unit is inactive/failed. This catches event-loop freezes that `Restart=` is blind to (the process is alive, just not doing anything).
+- **`whatsapp-bot-watchdog.timer`** — every 2 min runs `deploy/check-heartbeat.sh`, which restarts the bot if the `.heartbeat` file is stale >5 min, or if the unit is inactive/failed. This catches freezes that `Restart=` is blind to (the process is alive, just not working).
+
+**Heartbeat measures WhatsApp-readiness, not just node-liveness** (learned the hard way — see case study #11). `bot.js` writes the heartbeat every 60 s **only while `isReady` is true** (set on the `ready` event, cleared on `disconnected`). A client that authenticates but stalls before `ready` therefore lets the heartbeat go stale → the watchdog restarts it. As a faster backstop, `bot.js` also `process.exit(1)`s if it doesn't reach `ready` within `READY_TIMEOUT_MS` (default 4 min), so systemd restarts a stalled reconnect immediately instead of waiting for the nightly timer.
 
 ### Reply timing
 
@@ -299,6 +301,17 @@ Switched from regex-only to Gemini-primary with regex fallback. Tested the API a
 After ~7 weeks of running fine, the bot went dead for ~2 days with no alert. The lesson: **`Restart=on-failure` only catches processes that exit.** Chrome's memory crept up over multi-day uptime until the 1 GB box hit OOM/swap thrash and the process *froze* — alive but doing nothing — so systemd never restarted it, and `sshd` was too starved to even let me in. Diagnosis was forced through the GCP API instead of SSH: the instance showed `RUNNING` with port 22 accepting TCP but never returning an SSH banner — the textbook signature of a host thrashing in swap.
 
 **Recovery:** `gcloud compute instances reset` (hard reboot) — the WhatsApp session survived, no re-link needed. **Permanent fix:** the layered supervision in the "Latest iteration" section above. The key insight for future me: on a memory-tight box, design so a balloon becomes a *clean kill* (cgroup `MemoryMax` well below total RAM + `Restart=always`) and add an external **liveness watchdog** for freezes — never rely on crash-detection alone.
+
+### 11. The 24-hour stall (July 2026) — "alive" ≠ "ready"
+
+A missed reply exposed a hole in the case-study-#10 fix. On 07-07 the **nightly restart** reconnected, logged `Authenticated with WhatsApp`, but **never reached `Bot ready`** — WhatsApp Web stalled mid-resync. The bot sat half-initialized for a full **24 hours**, until the *next* nightly restart happened to succeed. Dad's next-morning greeting landed in that window and got no reply.
+
+Why nothing recovered it sooner — all three nets were blind to "alive but not ready":
+- `Restart=always` needs an *exit*; the process never crashed.
+- The **heartbeat watchdog was fooled**: the old heartbeat was a bare 60 s `setInterval`, which keeps ticking as long as node's event loop runs — it was measuring "node alive," not "WhatsApp connected." The stall kept stamping a fresh heartbeat, so the watchdog saw "healthy."
+- The nightly restart is the only unconditional net, and it runs *once a day* — hence the 24 h.
+
+**Fix:** heartbeat now only writes while `isReady` (so a stall goes stale → watchdog restarts in ~5 min), plus a `READY_TIMEOUT_MS` (4 min) in `bot.js` that `process.exit(1)`s if `ready` never fires → systemd restarts immediately. Lesson: a liveness signal must assert the thing that actually matters (WhatsApp connected), not a proxy for it (process running).
 
 ---
 

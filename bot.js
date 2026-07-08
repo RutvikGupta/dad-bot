@@ -188,6 +188,21 @@ const client = new Client({
 let qrPngPath = path.join(__dirname, 'qr.png');
 let qrOpenedOnce = false;
 
+// "node alive" (heartbeat ticking) is NOT the same as "WhatsApp connected". A reconnect can
+// authenticate but stall before 'ready' — seen 2026-07-07, when a nightly restart got stuck in that
+// state for 24h (heartbeat kept ticking, so the watchdog never noticed) and dad's next morning
+// greeting went unanswered. Guard both ways: (a) heartbeat only while ready (below), so a stalled
+// client goes stale and the watchdog restarts it; (b) hard-exit if 'ready' never arrives, so systemd
+// restarts it fast instead of waiting for the next nightly restart.
+const READY_TIMEOUT_MS = Number(process.env.READY_TIMEOUT_MS || config.readyTimeoutMs || 4 * 60 * 1000);
+let isReady = false;
+const readyTimer = setTimeout(() => {
+  if (!isReady) {
+    console.error(`Did not reach 'ready' within ${(READY_TIMEOUT_MS / 60000).toFixed(1)} min; exiting for a clean restart.`);
+    process.exit(1);
+  }
+}, READY_TIMEOUT_MS);
+
 client.on('qr', async (qr) => {
   console.log('\nScan this QR in WhatsApp -> Settings -> Linked Devices -> Link a Device:\n');
   qrcodeTerminal.generate(qr, { small: true });
@@ -213,11 +228,14 @@ client.on('auth_failure', (msg) => {
 });
 
 client.on('ready', () => {
+  isReady = true;
+  clearTimeout(readyTimer);
   console.log(`Bot ready. Monitoring chats: ${[...monitoredChats].join(', ')}. replyOncePerDay=${replyOncePerDay}.`);
   writeHeartbeat();
 });
 
 client.on('disconnected', (reason) => {
+  isReady = false;
   console.error('Disconnected:', reason);
   process.exit(1);
 });
@@ -315,9 +333,13 @@ process.on('SIGTERM', async () => {
   process.exit(0);
 });
 
-// Write a heartbeat immediately (so a fresh process clears any stale file before the watchdog's
-// grace period ends) and then every 60s. If the event loop freezes, this stops and the file ages out.
+// Heartbeat only while WhatsApp is actually connected (isReady). "node alive" isn't enough — a client
+// stuck after auth but before 'ready' would otherwise keep the heartbeat fresh and hide the stall from
+// the watchdog. Writing only when ready lets the file age out so the watchdog restarts a stalled bot.
+// The immediate write seeds the file so a healthy restart doesn't look stale during its ~60s warm-up.
 writeHeartbeat();
-setInterval(writeHeartbeat, 60 * 1000);
+setInterval(() => {
+  if (isReady) writeHeartbeat();
+}, 60 * 1000);
 
 client.initialize();
