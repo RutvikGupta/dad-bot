@@ -18,16 +18,33 @@ revive() {
   systemctl restart "$UNIT"
 }
 
+# Let systemd's scheduled automatic restart finish without racing it.
+state=$(systemctl show "$UNIT" -p ActiveState --value)
+if [[ "$state" == "activating" || "$state" == "deactivating" ]]; then
+  exit 0
+fi
+
 # Not running at all (inactive/failed) -> bring it back.
-if ! systemctl is-active --quiet "$UNIT"; then
+if [[ "$state" != "active" ]]; then
   revive "$UNIT not active"
   exit 0
 fi
 
-# Running but heartbeat stale -> event loop is wedged.
+# Give each new process time to connect, even when its previous heartbeat is stale/missing.
+# Monotonic boot-relative timestamps avoid wall-clock adjustments affecting this grace period.
+started_us=$(systemctl show "$UNIT" -p ActiveEnterTimestampMonotonic --value)
+read -r uptime_secs _ < /proc/uptime
+running_secs=$(( ${uptime_secs%%.*} - started_us / 1000000 ))
+if (( running_secs <= THRESHOLD_SECS )); then
+  exit 0
+fi
+
+# Running but heartbeat stale or absent -> WhatsApp is not healthy.
 if [[ -f "$HB" ]]; then
   age=$(( $(date +%s) - $(stat -c %Y "$HB") ))
   if (( age > THRESHOLD_SECS )); then
     revive "heartbeat stale ${age}s > ${THRESHOLD_SECS}s"
   fi
+else
+  revive "heartbeat missing after ${running_secs}s"
 fi

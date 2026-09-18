@@ -31,7 +31,7 @@ WORKDIR /app
 COPY package.json package-lock.json* ./
 RUN npm ci --omit=dev || npm install --omit=dev
 
-COPY bot.js ./
+COPY bot.js greeting-classifier.js connection-health.js ./
 
 ENV CONFIG_PATH=/data/config.json
 ENV STATE_PATH=/data/state.json

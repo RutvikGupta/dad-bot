@@ -4,6 +4,8 @@ const QRCode = require('qrcode');
 const { execFile } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const { DEFAULT_MODEL, classifyWithGemini } = require('./greeting-classifier');
+const { checkConnection } = require('./connection-health');
 
 const CONFIG_PATH = process.env.CONFIG_PATH || path.join(__dirname, 'config.json');
 const STATE_PATH = process.env.STATE_PATH || path.join(__dirname, 'state.json');
@@ -35,7 +37,7 @@ const triggerPattern = config.triggerPattern
   : /\b(?:g(?:o{2,}d|ud)?\s*mornin['’g]?|g['’]mornin['’g]?|gm|mornin['’g]?|subh\s*prabh?at|shubh\s*prabh?at|suprabh?at(?:am)?)\b|[☀🌅🌄🌞🌻]|सुप्रभात|शुभ\s*प्रभात/iu;
 
 const geminiApiKey = process.env.GEMINI_API_KEY || config.geminiApiKey;
-const geminiModel = config.geminiModel || 'gemini-2.5-flash-lite';
+const geminiModel = process.env.GEMINI_MODEL || config.geminiModel || DEFAULT_MODEL;
 let geminiClient = null;
 if (geminiApiKey) {
   try {
@@ -51,39 +53,18 @@ if (geminiApiKey) {
 // releases), so every classify call is bounded. On timeout we reject and fall back to regex.
 const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || config.geminiTimeoutMs || 10000);
 
-function withTimeout(promise, ms, label) {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
-    promise.then(
-      (value) => { clearTimeout(timer); resolve(value); },
-      (err) => { clearTimeout(timer); reject(err); },
-    );
-  });
-}
-
-const CLASSIFY_PROMPT = 'Classify this WhatsApp message. Answer with exactly one word: YES if the message is a "good morning" greeting (in any language — English like "good morning", "gooood morning", "gm", "morning"; Hindi transliterated like "subh prabhat", "suprabhat"; Hindi in Devanagari like "सुप्रभात"; or sunrise/sun emojis used as a morning greeting). Answer NO otherwise. Reply with only YES or NO, nothing else.\n\nMessage:';
-
-async function classifyWithGemini(body) {
-  const resp = await withTimeout(
-    geminiClient.models.generateContent({
-      model: geminiModel,
-      contents: `${CLASSIFY_PROMPT} ${body}`,
-      config: { maxOutputTokens: 4, temperature: 0 },
-    }),
-    GEMINI_TIMEOUT_MS,
-    'Gemini classify',
-  );
-  const answer = (resp.text || '').trim().toUpperCase();
-  return { answer, isYes: answer.startsWith('Y') };
-}
-
-async function isGoodMorningMessage(text) {
-  const body = (text || '').trim();
+async function isGoodMorningMessage(message) {
+  const body = (message.body || '').trim();
   if (!body) return false;
 
   if (geminiClient) {
     try {
-      const { answer, isYes } = await classifyWithGemini(body);
+      const { answer, isYes } = await classifyWithGemini(geminiClient, body, {
+        model: geminiModel,
+        timeoutMs: GEMINI_TIMEOUT_MS,
+        timezone: config.timezone || 'UTC',
+        timestamp: message.timestamp,
+      });
       console.log(`[gemini] "${body}" -> ${answer} (${isYes ? 'match' : 'no match'})`);
       return isYes;
     } catch (err) {
@@ -173,6 +154,8 @@ const lowMemoryMode = process.env.LOW_MEMORY === '1' || config.lowMemory === tru
 
 const client = new Client({
   authStrategy: new LocalAuth({ dataPath: SESSION_PATH }),
+  // Use current WhatsApp HTML on reconnect rather than replaying a stale cached build.
+  webVersionCache: { type: 'none' },
   puppeteer: {
     headless: true,
     args: [
@@ -196,14 +179,16 @@ let qrOpenedOnce = false;
 // restarts it fast instead of waiting for the next nightly restart.
 const READY_TIMEOUT_MS = Number(process.env.READY_TIMEOUT_MS || config.readyTimeoutMs || 4 * 60 * 1000);
 let isReady = false;
+let startupPhase = 'initializing';
 const readyTimer = setTimeout(() => {
   if (!isReady) {
-    console.error(`Did not reach 'ready' within ${(READY_TIMEOUT_MS / 60000).toFixed(1)} min; exiting for a clean restart.`);
+    console.error(`Did not reach 'ready' within ${(READY_TIMEOUT_MS / 60000).toFixed(1)} min (phase=${startupPhase}, whatsapp-web.js=${require('whatsapp-web.js/package.json').version}); exiting for a clean restart. Repeated failures require checking client compatibility, not just restarting.`);
     process.exit(1);
   }
 }, READY_TIMEOUT_MS);
 
 client.on('qr', async (qr) => {
+  startupPhase = 'waiting for QR scan';
   console.log('\nScan this QR in WhatsApp -> Settings -> Linked Devices -> Link a Device:\n');
   qrcodeTerminal.generate(qr, { small: true });
   try {
@@ -219,7 +204,12 @@ client.on('qr', async (qr) => {
 });
 
 client.on('authenticated', () => {
+  startupPhase = 'authenticated; loading WhatsApp integration';
   console.log('Authenticated with WhatsApp.');
+});
+
+client.on('loading_screen', percent => {
+  console.log(`WhatsApp loading: ${percent}%`);
 });
 
 client.on('auth_failure', (msg) => {
@@ -229,9 +219,10 @@ client.on('auth_failure', (msg) => {
 
 client.on('ready', () => {
   isReady = true;
+  startupPhase = 'ready';
   clearTimeout(readyTimer);
   console.log(`Bot ready. Monitoring chats: ${[...monitoredChats].join(', ')}. replyOncePerDay=${replyOncePerDay}.`);
-  writeHeartbeat();
+  void refreshHealth();
 });
 
 client.on('disconnected', (reason) => {
@@ -271,7 +262,7 @@ async function handleCandidate(message, { viaSelf }) {
   if (inFlight) return;
   inFlight = true;
   try {
-    if (!(await isGoodMorningMessage(message.body))) return;
+    if (!(await isGoodMorningMessage(message))) return;
 
     if (applyOnceGuard) {
       if (hasRepliedToday(chatId, today)) {
@@ -297,8 +288,7 @@ async function handleCandidate(message, { viaSelf }) {
     setTimeout(async () => {
       try {
         if (viaSelf) {
-          const chat = await client.getChatById(chatId);
-          await chat.sendMessage(replyText);
+          await client.sendMessage(chatId, replyText);
         } else {
           await message.reply(replyText);
         }
@@ -333,13 +323,33 @@ process.on('SIGTERM', async () => {
   process.exit(0);
 });
 
-// Heartbeat only while WhatsApp is actually connected (isReady). "node alive" isn't enough — a client
-// stuck after auth but before 'ready' would otherwise keep the heartbeat fresh and hide the stall from
-// the watchdog. Writing only when ready lets the file age out so the watchdog restarts a stalled bot.
-// The immediate write seeds the file so a healthy restart doesn't look stale during its ~60s warm-up.
-writeHeartbeat();
-setInterval(() => {
-  if (isReady) writeHeartbeat();
-}, 60 * 1000);
+// Probe the browser every minute: the ready event alone cannot detect a later renderer freeze
+// or a lost connection when the library misses its disconnected event. Two failed probes allow
+// a brief network hiccup before restarting; the external watchdog still handles a frozen Node loop.
+let healthCheckRunning = false;
+let healthFailures = 0;
+async function refreshHealth() {
+  if (!isReady || healthCheckRunning) return;
+  healthCheckRunning = true;
+  try {
+    await checkConnection(client);
+    if (!isReady) return;
+    healthFailures = 0;
+    writeHeartbeat();
+  } catch (err) {
+    console.error(`WhatsApp health check failed (${++healthFailures}/2):`, err.message);
+    if (healthFailures >= 2) {
+      isReady = false;
+      process.exit(1);
+    }
+  } finally {
+    healthCheckRunning = false;
+  }
+}
+setInterval(() => { void refreshHealth(); }, 60 * 1000);
 
-client.initialize();
+console.log(`Starting whatsapp-web.js ${require('whatsapp-web.js/package.json').version}.`);
+client.initialize().catch(err => {
+  console.error('WhatsApp initialization failed:', err);
+  process.exit(1);
+});

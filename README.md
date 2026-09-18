@@ -1,6 +1,6 @@
 # Dad Bot
 
-A tiny WhatsApp bot that auto-replies **"Good Morning Papa"** to my dad whenever he sends me a "good morning" message — in any language, spelling, or emoji — so he never feels left on read.
+A tiny WhatsApp bot that auto-replies **"Good Morning Papa"** to my dad's morning greetings, motivational quotes, blessings, and uplifting text messages — in any language — so he never feels left on read.
 
 Runs on a free GCP VM, classifies messages with Gemini (falls back to regex if Gemini is down), and stays within WhatsApp's "Linked Devices" flow so my phone can be offline.
 
@@ -8,13 +8,15 @@ Runs on a free GCP VM, classifies messages with Gemini (falls back to regex if G
 
 - **Node.js 20** + [`whatsapp-web.js`](https://github.com/pedroslopez/whatsapp-web.js) (drives headless Chrome to WhatsApp Web)
 - **Google Chrome stable** (not Ubuntu's snap chromium — it's slow and buggy with Puppeteer)
-- **Gemini 2.5 Flash Lite** via [`@google/genai`](https://www.npmjs.com/package/@google/genai) for intent classification; Unicode-aware regex as fallback
-- **systemd** for auto-restart + cgroup memory caps (`MemoryMax=900M`)
+- **Gemini 3.1 Flash-Lite** via [`@google/genai`](https://www.npmjs.com/package/@google/genai) for text intent classification; Unicode-aware regex as fallback
+- **systemd** for auto-restart, live WhatsApp health checks, daily restart, and cgroup memory caps (`MemoryMax=800M`)
 - **GCP e2-micro** (Always Free, Ubuntu 22.04) — $0/month
 
 ## Features
 
 - Catches any greeting form: `good morning`, `gooood morning`, `gm`, `subh prabhat`, `सुप्रभात`, `☀️`, `morning!`, etc.
+- Recognizes standalone inspirational quotes and positive wishes as implicit morning greetings; ignores ordinary requests, news, and bedtime greetings
+- Text only: does not read quote images
 - One reply per day per chat (timezone-aware)
 - Self-testing mode: bot can also monitor your own self-chat for testing without affecting dad's chat
 - Self-loop guard prevents the bot from replying to its own reply
@@ -42,7 +44,7 @@ See **[HANDOFF.md](./HANDOFF.md)** for the full setup walkthrough: GCP VM creati
   "timezone": "Asia/Kolkata",           // IANA tz for "today" rollover
   "replyOncePerDay": true,
   "geminiApiKey": "AIza...",            // omit to force regex-only
-  "geminiModel": "gemini-2.5-flash-lite"
+  "geminiModel": "gemini-3.1-flash-lite"
 }
 ```
 

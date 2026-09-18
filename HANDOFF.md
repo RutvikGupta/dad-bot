@@ -6,7 +6,39 @@ A personal WhatsApp bot that auto-replies **"Good Morning Papa"** when my dad se
 
 ---
 
-## Latest iteration — June 2026
+## Latest iteration — September 18, 2026
+
+**Incident:** `whatsapp-web.js` 1.34.6 authenticated but never emitted `ready` after the September 14 daily restart. The four-minute startup deadline correctly restarted the process, but restarting the same incompatible client could not repair it. The VM had adequate memory and disk; this was not the earlier OOM incident. Logs showed the last successful reply on September 14.
+
+**Recovery:** upgraded and pinned the official `whatsapp-web.js` **1.34.7** release, which includes startup/injection fixes. The existing WhatsApp session was preserved. After the upgrade the client reached `ready` with zero automatic restarts. See [upstream release notes](https://github.com/wwebjs/whatsapp-web.js/releases/tag/v1.34.7).
+
+**Reliability changes:**
+
+- The heartbeat is now refreshed only after a bounded, live `client.getState()` probe returns `CONNECTED`. Two consecutive failed probes restart the process; a frozen browser probe times out after 15 seconds. A past `ready` event is no longer sufficient evidence of health.
+- The watchdog also recovers a missing heartbeat after startup grace. It respects the current process's five-minute startup grace and does not race systemd while an automatic restart is in progress.
+- Startup logs include the client version, loading progress, and phase on timeout. Initialization errors are explicitly logged before exiting.
+- Self-chat replies call `client.sendMessage` directly, avoiding a chat-serialization lookup that failed against the current WhatsApp web app while reading history.
+- WhatsApp HTML caching is disabled so reconnects load the current web app instead of replaying stale HTML. Authentication storage is retained.
+- The client version is pinned and the lockfile committed. A future WhatsApp protocol change can still require a deliberate client update; no restart policy can guarantee compatibility with an external service.
+
+**Greeting semantics:** text-only classification now accepts standalone motivational quotes, thoughts for the day, encouragement, affirmations, devotional blessings, gratitude, and positive life advice as implicit morning greetings, without requiring the word “morning.” The prompt was refined after reviewing a limited sample from dad's chat with the owner's permission. The model receives the message timestamp in the configured timezone as context. Explicit night/evening/birthday greetings, ordinary requests, plain weather updates, news, and discussion about quotes remain negative. Images are not downloaded or analyzed. The once-per-day rule and reply delay are unchanged.
+
+**Model:** the default is the stable [**`gemini-3.1-flash-lite`**](https://ai.google.dev/gemini-api/docs/models/gemini-3.1-flash-lite), verified available with the deployment's existing key. Model selection is `GEMINI_MODEL` environment variable, then `config.geminiModel`, then the default. The production config must be updated too; changing only the default does not override an existing config value. The prompt and API call live in `greeting-classifier.js` and are shared with the live regression suite. Calls remain bounded by a 10-second timeout; invalid output and API errors fall back to the existing regex. Regex fallback recognizes explicit greetings, not the broader semantic quote interpretation.
+
+**Validation commands:**
+
+```bash
+npm test   # offline regression tests for connection health and classifier failures
+CONFIG_PATH=/opt/whatsapp-bot/config.json GEMINI_MODEL=gemini-3.1-flash-lite npm run test:classifier
+```
+
+The live suite uses synthetic examples and paces requests to avoid overwhelming free-tier limits. Never commit real chat samples, API keys, session data, or deployment credentials. Operations and host details remain in gitignored `DEPLOYMENT.local.md`.
+
+Validation on September 18: **47/47 synthetic classifier cases** and **7/7 reliability tests** passed on the Linux VM, including seven watchdog scenarios. With explicit owner approval to send historical samples to Gemini, a separate private check passed **9/9 cases**: four original messages, four versions with the morning-greeting suffix removed, and one synthetic bedtime contrast. Only result counts are recorded here; historical message text is not part of this repository. At 06:10 UTC the final deployment had passed the former four-minute failure window with zero automatic restarts, an advancing heartbeat, approximately 450 MiB service memory, and a successful watchdog check. No outbound WhatsApp test messages were sent.
+
+**Deploy all runtime modules together:** `bot.js`, `greeting-classifier.js`, and `connection-health.js`, plus `package.json`, `package-lock.json`, and the updated watchdog. Use `PUPPETEER_SKIP_DOWNLOAD=true PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true npm ci --omit=dev` on the VM. Preserve `config.json`, `state.json`, and `.wwebjs_auth/`. Restart the bot only after installing dependencies and all modules. Verify `ready`, a live `CONNECTED` state, an advancing heartbeat, and no restarts beyond the four-minute startup deadline. The September repair backup is `/opt/whatsapp-bot-backup-20260918/` (root-only).
+
+## Previous iteration — June 2026
 
 **Incident: the bot went silently dead for ~2 days.** Last successful reply was Jun 9; it was discovered dead on Jun 11. Root cause: the headless-Chrome footprint grew over multi-day uptime until the 1 GB VM went into an **OOM/swap thrash**. Critically, the process didn't *crash* — it **hung alive-but-frozen**, so systemd's `Restart=on-failure` (which only fires on process *exit*) never recovered it. The box was so starved that even `sshd` couldn't complete a connection. The original `MemoryMax=900M` was ≈ the whole 958 MB box, so the **host** thrashed before the cgroup could ever OOM-kill the service.
 
@@ -54,7 +86,7 @@ Bot:  (fresh day → replies) → "Good Morning Papa"
 | **Runtime** | Node.js 20 LTS | Matches the whatsapp-web.js client's supported range |
 | **WhatsApp client** | [`whatsapp-web.js`](https://github.com/pedroslopez/whatsapp-web.js) | Most mature unofficial JS client; uses real Chromium to drive WhatsApp Web protocol |
 | **Browser** | Google Chrome stable (apt package) | Replaced Ubuntu's `chromium-browser` (a slow snap); `google-chrome-stable` installs fast and plays nice with Puppeteer |
-| **Intent classification** | Gemini 2.5 Flash Lite ([@google/genai](https://www.npmjs.com/package/@google/genai)) | Cheap (~$0.0001/message), fast (~400ms), handles Hindi transliterated variants, emojis, elongated forms |
+| **Intent classification** | Gemini 3.1 Flash-Lite ([@google/genai](https://www.npmjs.com/package/@google/genai)) | Text greetings, multilingual quotes, affirmations, and blessings; bounded requests with regex fallback |
 | **Fallback classifier** | Hand-tuned regex (Unicode-aware) | Fires when Gemini errors (429, 503, network) — bot keeps working |
 | **Process manager** | systemd | Auto-restart on crash, boot-persistence, cgroup memory limits |
 | **Host** | GCP e2-micro (Always Free, us-central1-a) | 1 vCPU shared, 1 GB RAM, 30 GB disk, $0/mo forever |
@@ -103,7 +135,7 @@ Bot:  (fresh day → replies) → "Good Morning Papa"
 │                        │                                │
 │                        ▼                                │
 │  ┌────────────────────┐    ┌────────────────────────┐   │
-│  │  Gemini 2.5 Flash  │ OR │  Regex fallback        │   │
+│  │  Gemini 3.1 Flash  │ OR │  Regex fallback        │   │
 │  │  Lite (@google/    │    │  /\b(?:g(?:o{2,}d|ud)? │   │
 │  │  genai)            │    │  \s*mornin…             │   │
 │  └────────────────────┘    └────────────────────────┘   │
@@ -132,20 +164,9 @@ Bot:  (fresh day → replies) → "Good Morning Papa"
 
 ### Intent classification (Gemini-primary, regex-fallback)
 
-Each incoming message is sent to Gemini with this prompt:
+`greeting-classifier.js` is the source of truth for the system prompt. It asks whether “Good Morning Papa” naturally acknowledges the message, covering explicit greetings as well as uplifting quotes, affirmations, and blessings. The message and sender-local timestamp are separate JSON data, not prompt instructions. See the September iteration above for the inclusion/exclusion rules.
 
-```
-Classify this WhatsApp message. Answer with exactly one word: YES if the
-message is a "good morning" greeting (in any language — English like
-"good morning", "gooood morning", "gm", "morning"; Hindi transliterated
-like "subh prabhat", "suprabhat"; Hindi in Devanagari like "सुप्रभात";
-or sunrise/sun emojis used as a morning greeting). Answer NO otherwise.
-Reply with only YES or NO, nothing else.
-
-Message: <body>
-```
-
-`maxOutputTokens=4, temperature=0`. Runs in ~300–500ms. If Gemini returns a 429 (free-tier RPM hit), 503 (transient overload), or any network/SDK error, the code falls back to a tuned regex that covers the common forms so the bot never goes silent.
+Gemini 3.1 uses minimal thinking and a 64-token output budget. Only exact `YES`/`NO` answers are accepted. API failures, malformed answers, and requests exceeding 10 seconds fall back to the explicit-greeting regex. The model's semantic quote interpretation is unavailable while using regex fallback.
 
 ### Once-per-day, per-chat
 
@@ -388,13 +409,19 @@ sudo systemctl restart whatsapp-bot
 # Locally:
 vim ~/whatsapp-goodmorning-bot/bot.js
 
-# Upload + restart:
-scp -i ~/.ssh/whatsapp_bot_oracle ~/whatsapp-goodmorning-bot/bot.js \
-  rutvik@<VM_PUBLIC_IP>:/tmp/bot.js
+# Upload all runtime modules + dependency manifests:
+scp -i ~/.ssh/whatsapp_bot_oracle bot.js greeting-classifier.js connection-health.js \
+  package.json package-lock.json rutvik@<VM_PUBLIC_IP>:/tmp/
 ssh -i ~/.ssh/whatsapp_bot_oracle rutvik@<VM_PUBLIC_IP> \
-  'sudo mv /tmp/bot.js /opt/whatsapp-bot/bot.js && \
-   sudo chown botuser:botuser /opt/whatsapp-bot/bot.js && \
-   sudo systemctl restart whatsapp-bot'
+  'set -e
+   sudo systemctl stop whatsapp-bot-watchdog.timer
+   trap "sudo systemctl start whatsapp-bot; sudo systemctl start whatsapp-bot-watchdog.timer" EXIT
+   sudo systemctl stop whatsapp-bot
+   for f in bot.js greeting-classifier.js connection-health.js package.json package-lock.json; do
+     sudo install -o botuser -g botuser -m 644 "/tmp/$f" "/opt/whatsapp-bot/$f"
+   done
+   cd /opt/whatsapp-bot
+   sudo -u botuser env PUPPETEER_SKIP_DOWNLOAD=true PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true npm ci --omit=dev'
 ```
 
 ### Update config (dad's number, reply message, API key)

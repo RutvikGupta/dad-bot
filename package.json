@@ -4,7 +4,9 @@
   "description": "Auto-reply 'good morning' to dad when he sends 'good morning'",
   "main": "bot.js",
   "scripts": {
-    "start": "node bot.js"
+    "start": "node bot.js",
+    "test": "node --test test-reliability.js",
+    "test:classifier": "node test-gemini-classifier.js"
   },
   "engines": {
     "node": ">=18"
@@ -13,6 +15,6 @@
     "@google/genai": "^1.50.1",
     "qrcode": "^1.5.4",
     "qrcode-terminal": "^0.12.0",
-    "whatsapp-web.js": "^1.26.0"
+    "whatsapp-web.js": "1.34.7"
   }
 }
