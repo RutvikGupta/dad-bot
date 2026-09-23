@@ -2,7 +2,6 @@
   "dadNumber": "15551234567",
   "replyMessage": "Good Morning Papa",
   "timezone": "Asia/Kolkata",
-  "geminiModel": "gemini-3.1-flash-lite",
   "replyOncePerDay": true,
   "testMode": false
 }

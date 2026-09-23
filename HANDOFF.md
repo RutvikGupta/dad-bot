@@ -6,7 +6,27 @@ A personal WhatsApp bot that auto-replies **"Good Morning Papa"** when my dad se
 
 ---
 
-## Latest iteration — September 18, 2026
+## Latest iteration — September 23, 2026
+
+**Symptom:** dad's daily quotes went unanswered on September 22 and 23. It looked like the prompt didn't recognize the new style: bilingual English/Hindi Bhagavad Gita verses ending in "Jai Shri Krishna".
+
+**Root cause: model overload, not the prompt.** Logs showed `Gemini classify timed out after 10000ms` on 4 of 5 mornings (September 19, 21, 22, 23), so the bot fell back to the explicit-greeting regex. September 19 and 21 were still answered, but only because dad appended "Gooood Morning". The September 22 and 23 messages ended in "Jai Shri Krishna" and got no reply. Probes from the VM: `gemini-3.1-flash-lite` returned `503 "This model is currently experiencing high demand"` on most calls and took 8–34 s when it did answer. `gemini-3.5-flash` returned 503 on every call. The network was fine (TLS handshake in ~0.1 s). Every model that did respond classified synthetic look-alikes of the quotes as YES with the old prompt.
+
+**Fix:**
+
+- **Model fallback chain** (`DEFAULT_MODELS` in `greeting-classifier.js`): `gemma-4-26b-a4b-it` → `gemini-2.5-flash-lite` → `gemini-3.5-flash-lite` → `gemini-3.1-flash-lite` → regex. Each attempt is bounded by 15 s (`GEMINI_TIMEOUT_MS`). A 503/429, timeout, or malformed answer moves on to the next model. Logs name the model that answered (`[gemini <model>]`) and each failed attempt.
+- **Gemma 4 needs `thinkingLevel: 'minimal'`.** By default it thinks and uses up the 64-token budget before answering, which shows up as an "invalid classification". It rejects `thinkingBudget`. Minimal thinking applies to `gemini-3*` and `gemma-4*` models.
+- **Free-tier quotas are per model and tiny.** `gemini-2.5-flash-lite` allows 10 requests/min and **20/day**, and quota resets at midnight Pacific (~07:00 UTC), which is *after* dad's morning. One run of the live suite against it uses up the day. Gemma 4 handled 53 requests at ~24/min with no 429s. Run the live suite against Gemma (the default). Only test a Gemini model when needed, and not just before dad's morning.
+- **Model config:** `config.geminiModel` / `GEMINI_MODEL` accept one model, a comma-separated list, or an array. These are tried first, and the defaults are always appended. The production config no longer sets `geminiModel`.
+- **Messages are queued, not dropped.** The old in-flight lock silently discarded any message that arrived during a classification. With fallbacks, a classification can take tens of seconds, so messages are now handled one at a time in order.
+- **Morning-aware regex fallback:** between 04:00 and 12:00 in the configured timezone, it also accepts a quoted passage (≥20 chars) or a devotional sign-off: Jai Shri Krishna/Ram or Radhe Radhe, in Latin, Devanagari, or Gujarati script. Explicit greetings still match at any hour.
+- **Prompt:** added a bullet for scripture and spiritual teachings (Gita verses, sayings of saints, bilingual text with verse references and devotional sign-offs), plus two examples. One of them is a sign-off followed by an ordinary request, which is NO.
+
+**Validation (September 23):** offline `npm test` **11/11** on the VM, including the new fallback-chain and morning-regex tests and the watchdog scenarios. Live suite with the updated prompt: **53/53** on `gemma-4-26b-a4b-it`. The six new cases are synthetic Gita/quote forwards and sign-off-plus-request negatives. Real chat messages were read in the VM logs for diagnosis only and were not sent to Gemini again. After deployment the bot reached `ready` in 68 s with zero restarts and a fresh heartbeat. No outbound WhatsApp test messages were sent. Backup: `/opt/whatsapp-bot-backup-20260923/` (root-only).
+
+**Recommendation:** enabling billing on the Gemini API key's project would remove the 20/day caps and get priority during "high demand" spikes. At 1–5 calls/day the cost is negligible. This is the owner's decision.
+
+## Previous iteration — September 18, 2026
 
 **Incident:** `whatsapp-web.js` 1.34.6 authenticated but never emitted `ready` after the September 14 daily restart. The four-minute startup deadline correctly restarted the process, but restarting the same incompatible client could not repair it. The VM had adequate memory and disk; this was not the earlier OOM incident. Logs showed the last successful reply on September 14.
 
@@ -38,7 +58,7 @@ Validation on September 18: **47/47 synthetic classifier cases** and **7/7 relia
 
 **Deploy all runtime modules together:** `bot.js`, `greeting-classifier.js`, and `connection-health.js`, plus `package.json`, `package-lock.json`, and the updated watchdog. Use `PUPPETEER_SKIP_DOWNLOAD=true PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true npm ci --omit=dev` on the VM. Preserve `config.json`, `state.json`, and `.wwebjs_auth/`. Restart the bot only after installing dependencies and all modules. Verify `ready`, a live `CONNECTED` state, an advancing heartbeat, and no restarts beyond the four-minute startup deadline. The September repair backup is `/opt/whatsapp-bot-backup-20260918/` (root-only).
 
-## Previous iteration — June 2026
+## Earlier iteration — June 2026
 
 **Incident: the bot went silently dead for ~2 days.** Last successful reply was Jun 9; it was discovered dead on Jun 11. Root cause: the headless-Chrome footprint grew over multi-day uptime until the 1 GB VM went into an **OOM/swap thrash**. Critically, the process didn't *crash* — it **hung alive-but-frozen**, so systemd's `Restart=on-failure` (which only fires on process *exit*) never recovered it. The box was so starved that even `sshd` couldn't complete a connection. The original `MemoryMax=900M` was ≈ the whole 958 MB box, so the **host** thrashed before the cgroup could ever OOM-kill the service.
 
@@ -86,8 +106,8 @@ Bot:  (fresh day → replies) → "Good Morning Papa"
 | **Runtime** | Node.js 20 LTS | Matches the whatsapp-web.js client's supported range |
 | **WhatsApp client** | [`whatsapp-web.js`](https://github.com/pedroslopez/whatsapp-web.js) | Most mature unofficial JS client; uses real Chromium to drive WhatsApp Web protocol |
 | **Browser** | Google Chrome stable (apt package) | Replaced Ubuntu's `chromium-browser` (a slow snap); `google-chrome-stable` installs fast and plays nice with Puppeteer |
-| **Intent classification** | Gemini 3.1 Flash-Lite ([@google/genai](https://www.npmjs.com/package/@google/genai)) | Text greetings, multilingual quotes, affirmations, and blessings; bounded requests with regex fallback |
-| **Fallback classifier** | Hand-tuned regex (Unicode-aware) | Fires when Gemini errors (429, 503, network) — bot keeps working |
+| **Intent classification** | Gemma 4 → Gemini 2.5/3.5/3.1 Flash-Lite fallback chain ([@google/genai](https://www.npmjs.com/package/@google/genai)) | Text greetings, multilingual quotes, scripture, affirmations, and blessings; each model attempt bounded, next model on 503/429/timeout |
+| **Fallback classifier** | Hand-tuned regex (Unicode-aware) | Fires only when every model fails; also accepts quotes and devotional sign-offs in the local morning |
 | **Process manager** | systemd | Auto-restart on crash, boot-persistence, cgroup memory limits |
 | **Host** | GCP e2-micro (Always Free, us-central1-a) | 1 vCPU shared, 1 GB RAM, 30 GB disk, $0/mo forever |
 | **OS** | Ubuntu 22.04 LTS | Google's default image, widely documented, good Chrome support |
@@ -135,9 +155,9 @@ Bot:  (fresh day → replies) → "Good Morning Papa"
 │                        │                                │
 │                        ▼                                │
 │  ┌────────────────────┐    ┌────────────────────────┐   │
-│  │  Gemini 3.1 Flash  │ OR │  Regex fallback        │   │
-│  │  Lite (@google/    │    │  /\b(?:g(?:o{2,}d|ud)? │   │
-│  │  genai)            │    │  \s*mornin…             │   │
+│  │  Gemma 4 → Gemini  │ OR │  Regex fallback        │   │
+│  │  Flash-Lite chain  │    │  /\b(?:g(?:o{2,}d|ud)? │   │
+│  │  (@google/genai)   │    │  \s*mornin…             │   │
 │  └────────────────────┘    └────────────────────────┘   │
 │                                                         │
 │                                                         │
@@ -166,7 +186,7 @@ Bot:  (fresh day → replies) → "Good Morning Papa"
 
 `greeting-classifier.js` is the source of truth for the system prompt. It asks whether “Good Morning Papa” naturally acknowledges the message, covering explicit greetings as well as uplifting quotes, affirmations, and blessings. The message and sender-local timestamp are separate JSON data, not prompt instructions. See the September iteration above for the inclusion/exclusion rules.
 
-Gemini 3.1 uses minimal thinking and a 64-token output budget. Only exact `YES`/`NO` answers are accepted. API failures, malformed answers, and requests exceeding 10 seconds fall back to the explicit-greeting regex. The model's semantic quote interpretation is unavailable while using regex fallback.
+Models are tried in order (`DEFAULT_MODELS`; see the September 23 iteration). Gemini 3 and Gemma 4 use minimal thinking; all use a 64-token output budget. Only exact `YES`/`NO` answers are accepted. An API failure, malformed answer, or attempt exceeding 15 seconds moves to the next model. Only after every model fails does the bot use the regex, which matches explicit greetings at any hour and quoted passages or devotional sign-offs in the local morning.
 
 ### Once-per-day, per-chat
 
@@ -490,7 +510,7 @@ If you change a unit/timer file, redeploy it to `/etc/systemd/system/`, then `su
   "timezone": "Asia/Kolkata",           // IANA tz for date rollover
   "replyOncePerDay": true,              // applies to non-test chats only
   "geminiApiKey": "...",                // omit to force regex-only
-  "geminiModel": "gemini-2.5-flash-lite",
+  "geminiModel": null,                  // optional model(s) to try first; the default chain stays as fallback
   "triggerPattern": null                // optional regex override
 }
 ```
@@ -526,7 +546,7 @@ Accepted false positives (bounded by once-per-day cap): `tomorrow morning let's 
 
 - **WhatsApp ToS.** `whatsapp-web.js` drives WhatsApp Web, which technically violates WhatsApp's Terms of Service. Risk on a light personal-use bot that replies ≤1 time per day is low but non-zero. Don't link a business-critical WhatsApp number.
 - **Linked Devices session expiry.** If I don't use WhatsApp on my phone for ~30 days, WhatsApp auto-unlinks all devices. Bot will need re-linking via QR.
-- **Gemini free-tier quota.** 10 RPM / 1500 per day for `gemini-2.5-flash-lite`. Well beyond what dad's messages will ever consume, but documented for future me.
+- **Gemini free-tier quota.** Per model and small: `gemini-2.5-flash-lite` is 10 RPM / 20 per day (September 2026). Dad's messages need only a few calls a day, but a live test run can use up a model's day. The fallback chain spreads load across models, and Gemma 4's quota is much larger. Free-tier models also get throttled first under "high demand" (503s).
 - **e2-micro memory headroom is tight.** 550 MB steady on a 958 MB box. A slow Chrome leak over days *did* take it down once (June 2026) — and as a silent *hang*, not a clean crash, so the old `Restart=on-failure` missed it entirely. Now mitigated by `Restart=always` + `MemoryMax=800M` (clean OOM-kill) + nightly recycle + heartbeat watchdog. If memory pressure ever returns despite this, the real fix is migrating to the Oracle ARM free tier (24 GB RAM).
 - **Billing lock-in.** Always Free stays free as long as you stay within quotas. One accidental VM spin-up in a non-free region would start billing. The bot is configured to stay in us-central1-a which is always-free-eligible.
 
@@ -543,7 +563,7 @@ If you're an AI agent asked to make changes here:
 5. **Test in self-chat first.** The bot monitors both dad's chat (production) and my self-chat (test mode, no once-per-day cap). Self-chat is for verifying behavior. Dad's chat is real.
 6. **Memory is the main constraint.** 800 MB hard cap on a 958 MB box. If you add a feature, benchmark memory before deploying. A leak here doesn't just crash — it can *hang* the whole VM (see case study #10), so the supervision (Restart=always + nightly restart + heartbeat watchdog) matters; don't remove it.
 7. **Date handling is timezone-sensitive.** Dad is in India, I'm in Toronto. The once-per-day boundary is Asia/Kolkata midnight (dad's day), not mine.
-8. **Fallback matters.** When Gemini fails (rate limit, network, 503), the regex takes over. Don't break that path by accident.
+8. **Fallback matters.** When a model fails (rate limit, network, 503), the next model in the chain is tried, and the regex takes over if all fail. Don't break that path by accident. Check logs for `failed (HTTP 503)` before blaming the prompt.
 
 ---
 

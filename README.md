@@ -8,7 +8,7 @@ Runs on a free GCP VM, classifies messages with Gemini (falls back to regex if G
 
 - **Node.js 20** + [`whatsapp-web.js`](https://github.com/pedroslopez/whatsapp-web.js) (drives headless Chrome to WhatsApp Web)
 - **Google Chrome stable** (not Ubuntu's snap chromium — it's slow and buggy with Puppeteer)
-- **Gemini 3.1 Flash-Lite** via [`@google/genai`](https://www.npmjs.com/package/@google/genai) for text intent classification; Unicode-aware regex as fallback
+- **Gemma 4 / Gemini Flash-Lite** via [`@google/genai`](https://www.npmjs.com/package/@google/genai) for text intent classification, falling through a chain of models when one is overloaded; Unicode-aware regex as last resort
 - **systemd** for auto-restart, live WhatsApp health checks, daily restart, and cgroup memory caps (`MemoryMax=800M`)
 - **GCP e2-micro** (Always Free, Ubuntu 22.04) — $0/month
 
@@ -20,7 +20,7 @@ Runs on a free GCP VM, classifies messages with Gemini (falls back to regex if G
 - One reply per day per chat (timezone-aware)
 - Self-testing mode: bot can also monitor your own self-chat for testing without affecting dad's chat
 - Self-loop guard prevents the bot from replying to its own reply
-- Graceful degradation: Gemini rate limit or outage → regex keeps the bot alive
+- Graceful degradation: model overloaded or rate-limited → next model in the chain → regex keeps the bot alive
 
 ## Quick start (local)
 
@@ -44,7 +44,7 @@ See **[HANDOFF.md](./HANDOFF.md)** for the full setup walkthrough: GCP VM creati
   "timezone": "Asia/Kolkata",           // IANA tz for "today" rollover
   "replyOncePerDay": true,
   "geminiApiKey": "AIza...",            // omit to force regex-only
-  "geminiModel": "gemini-3.1-flash-lite"
+  "geminiModel": "gemma-4-26b-a4b-it"   // optional: model(s) to try first; the default chain stays as fallback
 }
 ```
 

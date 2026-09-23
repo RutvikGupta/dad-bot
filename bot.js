@@ -4,7 +4,9 @@ const QRCode = require('qrcode');
 const { execFile } = require('child_process');
 const fs = require('fs');
 const path = require('path');
-const { DEFAULT_MODEL, classifyWithGemini } = require('./greeting-classifier');
+const {
+  DEFAULT_TRIGGER_PATTERN, classifyWithFallback, resolveModels, matchesRegexFallback,
+} = require('./greeting-classifier');
 const { checkConnection } = require('./connection-health');
 
 const CONFIG_PATH = process.env.CONFIG_PATH || path.join(__dirname, 'config.json');
@@ -34,24 +36,24 @@ const replyOncePerDay = config.replyOncePerDay !== false;
 
 const triggerPattern = config.triggerPattern
   ? new RegExp(config.triggerPattern, 'iu')
-  : /\b(?:g(?:o{2,}d|ud)?\s*mornin['’g]?|g['’]mornin['’g]?|gm|mornin['’g]?|subh\s*prabh?at|shubh\s*prabh?at|suprabh?at(?:am)?)\b|[☀🌅🌄🌞🌻]|सुप्रभात|शुभ\s*प्रभात/iu;
+  : DEFAULT_TRIGGER_PATTERN;
 
 const geminiApiKey = process.env.GEMINI_API_KEY || config.geminiApiKey;
-const geminiModel = process.env.GEMINI_MODEL || config.geminiModel || DEFAULT_MODEL;
+const geminiModels = resolveModels(process.env.GEMINI_MODEL || config.geminiModel);
 let geminiClient = null;
 if (geminiApiKey) {
   try {
     const { GoogleGenAI } = require('@google/genai');
     geminiClient = new GoogleGenAI({ apiKey: geminiApiKey });
-    console.log(`Gemini classifier enabled (${geminiModel}).`);
+    console.log(`Gemini classifier enabled (${geminiModels.join(' -> ')}).`);
   } catch (err) {
     console.warn('@google/genai not installed; falling back to regex.', err.message);
   }
 }
 
-// A hung Gemini request would otherwise wedge the bot forever (the single in-flight lock never
-// releases), so every classify call is bounded. On timeout we reject and fall back to regex.
-const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || config.geminiTimeoutMs || 10000);
+// A hung Gemini request would otherwise wedge the message queue forever, so every classify call is
+// bounded (per model attempt). On timeout we try the next model, then fall back to regex.
+const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || config.geminiTimeoutMs || 15000);
 
 async function isGoodMorningMessage(message) {
   const body = (message.body || '').trim();
@@ -59,20 +61,24 @@ async function isGoodMorningMessage(message) {
 
   if (geminiClient) {
     try {
-      const { answer, isYes } = await classifyWithGemini(geminiClient, body, {
-        model: geminiModel,
+      const { answer, isYes, model } = await classifyWithFallback(geminiClient, body, {
+        models: geminiModels,
         timeoutMs: GEMINI_TIMEOUT_MS,
         timezone: config.timezone || 'UTC',
         timestamp: message.timestamp,
+        onError: (failedModel, err) => console.warn(
+          `Gemini ${failedModel} failed (${err.status ? `HTTP ${err.status}` : err.message}); trying next model.`),
       });
-      console.log(`[gemini] "${body}" -> ${answer} (${isYes ? 'match' : 'no match'})`);
+      console.log(`[gemini ${model}] "${body}" -> ${answer} (${isYes ? 'match' : 'no match'})`);
       return isYes;
     } catch (err) {
-      console.warn('Gemini call failed, falling back to regex:', err.message);
+      console.warn(`${err.message}; falling back to regex.`);
     }
   }
 
-  const isMatch = triggerPattern.test(body);
+  const isMatch = matchesRegexFallback(body, {
+    triggerPattern, timezone: config.timezone || 'UTC', timestamp: message.timestamp,
+  });
   console.log(`[regex] "${body}" -> ${isMatch ? 'match' : 'no match'}`);
   return isMatch;
 }
@@ -231,8 +237,6 @@ client.on('disconnected', (reason) => {
   process.exit(1);
 });
 
-let inFlight = false;
-
 async function handleCandidate(message, { viaSelf }) {
   // In whatsapp-web.js, message.from is always the chat's WID (chat partner's @c.us, or your own @c.us for self-chat)
   // regardless of direction. message.to for self-chat is sometimes a @lid (Linked ID), so don't rely on it.
@@ -259,17 +263,11 @@ async function handleCandidate(message, { viaSelf }) {
     return;
   }
 
-  if (inFlight) return;
-  inFlight = true;
   try {
     if (!(await isGoodMorningMessage(message))) return;
 
     if (applyOnceGuard) {
-      if (hasRepliedToday(chatId, today)) {
-        console.log(`[${today}] Race: already replied in ${chatId} today; skipping.`);
-        return;
-      }
-      // Claim today's slot before releasing the in-flight lock and before the timer fires,
+      // Claim today's slot before the next queued message is handled and before the timer fires,
       // so a second incoming "good morning" during the delay doesn't schedule a duplicate.
       recordReply(chatId, today);
     }
@@ -299,12 +297,19 @@ async function handleCandidate(message, { viaSelf }) {
     }, delayMs);
   } catch (err) {
     console.error('Failed to schedule reply:', err);
-  } finally {
-    inFlight = false;
   }
 }
 
-client.on('message', (message) => handleCandidate(message, { viaSelf: false }));
+// Handle messages one at a time. A classification can take tens of seconds when models fall back,
+// so later messages wait in line instead of being dropped (the old in-flight lock discarded them).
+let messageQueue = Promise.resolve();
+function enqueueCandidate(message, options) {
+  messageQueue = messageQueue
+    .then(() => handleCandidate(message, options))
+    .catch(err => console.error('Failed to handle message:', err));
+}
+
+client.on('message', (message) => enqueueCandidate(message, { viaSelf: false }));
 
 // For self-testing: listen to outgoing messages but ONLY in the user's self-chat.
 // Filter by message.from (chat ID); self-chat's `from` is user's own @c.us, dad-chat's `from` is dad's @c.us.
@@ -313,7 +318,7 @@ if (testChatId) {
   client.on('message_create', (message) => {
     if (!message.fromMe) return;
     if (message.from !== testChatId) return;
-    handleCandidate(message, { viaSelf: true });
+    enqueueCandidate(message, { viaSelf: true });
   });
 }
 

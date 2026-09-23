@@ -1,7 +1,9 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { checkConnection } = require('./connection-health');
-const { classifyWithGemini } = require('./greeting-classifier');
+const {
+  DEFAULT_MODELS, classifyWithGemini, classifyWithFallback, resolveModels, matchesRegexFallback,
+} = require('./greeting-classifier');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -30,9 +32,58 @@ test('malformed/empty model output raises an error so the bot uses regex fallbac
   }
 });
 
-test('a hung classifier releases the in-flight handler via a timeout', async () => {
+test('a hung classifier releases the message queue via a timeout', async () => {
   const client = { models: { generateContent: () => new Promise(() => {}) } };
   await assert.rejects(classifyWithGemini(client, 'good morning', { timeoutMs: 20 }), /timed out/);
+});
+
+test('an overloaded, hung, or garbled model falls through to the next model', async () => {
+  const outcomes = {
+    busy: () => Promise.reject(Object.assign(new Error('high demand'), { status: 503 })),
+    hung: () => new Promise(() => {}),
+    garbled: async () => ({ text: 'Thinking about it...' }),
+    good: async () => ({ text: 'YES' }),
+  };
+  const client = { models: { generateContent: ({ model }) => outcomes[model]() } };
+  const failed = [];
+  const result = await classifyWithFallback(client, 'Count your blessings.', {
+    models: ['busy', 'hung', 'garbled', 'good'], timeoutMs: 20, onError: model => failed.push(model),
+  });
+  assert.deepEqual(result, { answer: 'YES', isYes: true, model: 'good' });
+  assert.deepEqual(failed, ['busy', 'hung', 'garbled']);
+});
+
+test('the bot falls back to regex only after every model fails', async () => {
+  const client = { models: { generateContent: async () => { throw new Error('quota exceeded'); } } };
+  await assert.rejects(classifyWithFallback(client, 'good morning', { models: ['a', 'b'] }), /All Gemini models failed/);
+});
+
+test('a configured model goes first and the default models remain as fallbacks', () => {
+  assert.deepEqual(resolveModels(), DEFAULT_MODELS);
+  assert.deepEqual(resolveModels(DEFAULT_MODELS[2]), [DEFAULT_MODELS[2], ...DEFAULT_MODELS.filter((_, i) => i !== 2)]);
+  assert.deepEqual(resolveModels('x, y').slice(0, 2), ['x', 'y']);
+  assert.deepEqual(resolveModels(['x', DEFAULT_MODELS[0]]), ['x', ...DEFAULT_MODELS]);
+});
+
+test('regex fallback accepts quotes and devotional sign-offs only in the local morning', () => {
+  const at = iso => ({ timezone: 'Asia/Kolkata', timestamp: Date.parse(iso) / 1000 });
+  const morning = at('2026-09-23T02:45:00Z'); // 08:15 IST
+  const evening = at('2026-09-23T14:30:00Z'); // 20:00 IST
+  for (const body of [
+    'English: "Pleasure and pain come and go; bear them patiently." — Lord Krishna (Bhagavad Gita 2.14)\n\nJay Shri Krishna',
+    '"Success is not final, failure is not fatal: it is the courage to continue that counts."',
+    'राधे राधे',
+    'Radhe Radhe',
+    'જય શ્રી કૃષ્ણ',
+    'Jai Shree Krushna',
+  ]) {
+    assert.equal(matchesRegexFallback(body, morning), true, body);
+    assert.equal(matchesRegexFallback(body, evening), false, body);
+  }
+  assert.equal(matchesRegexFallback('Gooood Morning', evening), true);
+  assert.equal(matchesRegexFallback('Please call me after lunch.', morning), false);
+  assert.equal(matchesRegexFallback('He said "ok"', morning), false);
+  assert.equal(matchesRegexFallback('hi', { ...morning, triggerPattern: /^hi$/iu }), true);
 });
 
 test('Linux watchdog recovers missing/stale heartbeats and respects startup/restart grace', {

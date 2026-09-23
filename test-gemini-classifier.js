@@ -4,7 +4,7 @@
 
 const fs = require('fs');
 const { GoogleGenAI } = require('@google/genai');
-const { DEFAULT_MODEL, classifyWithGemini } = require('./greeting-classifier');
+const { classifyWithGemini, resolveModels } = require('./greeting-classifier');
 
 const config = process.env.CONFIG_PATH
   ? JSON.parse(fs.readFileSync(process.env.CONFIG_PATH, 'utf8')) : {};
@@ -14,7 +14,8 @@ if (!apiKey) {
   process.exit(1);
 }
 
-const model = process.env.GEMINI_MODEL || config.geminiModel || DEFAULT_MODEL;
+// Tests one model (the first in the configured chain) so each fallback model can be checked on its own.
+const model = resolveModels(process.env.GEMINI_MODEL || config.geminiModel)[0];
 const client = new GoogleGenAI({ apiKey });
 
 // [input, expected]
@@ -36,6 +37,13 @@ const cases = [
   ['I choose calm over worry and courage over fear.', true],
   ['Start the day with purpose; finish it proud of your effort.', true],
   ['May the divine light guide your steps and fill your heart with peace.', true],
+  // Bilingual scripture forwards with a devotional sign-off (philosophical, not overtly motivational)
+  ['English: "The mind is restless and hard to control, but it can be trained by practice and detachment." — Lord Krishna (Bhagavad Gita 6.35)Hindi: "मन चंचल है, पर अभ्यास और वैराग्य से वश में होता है।" — श्रीकृष्ण (भगवद् गीता 6.35)\n\nJai Shri Krishna', true],
+  ['English: "For the one who is born, death is certain; for the one who dies, birth is certain." — Lord Krishna (Bhagavad Gita 2.27)Hindi: "जो जन्मा है उसकी मृत्यु निश्चित है।" — श्रीकृष्ण\n\nJay Shree Krishna', true],
+  ['"Do not dwell in the past, do not dream of the future, concentrate the mind on the present moment." — Buddha', true],
+  ['"Whatever you are, be a good one." — Abraham Lincoln\n\nGooood Morning', true],
+  ['Jai Shri Krishna. Please send the electricity bill money today.', false],
+  ['Radhe Radhe. Did you reach home?', false],
   // English — should match
   ['good morning', true],
   ['Good Morning!', true],
