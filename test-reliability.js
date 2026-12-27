@@ -18,12 +18,12 @@ test('a disconnected client fails even if it was previously ready', async () => 
   await assert.rejects(checkConnection({ getState: async () => 'UNPAIRED' }), /UNPAIRED/);
 });
 
-test('a frozen browser does not leave the health probe hanging', async () => {
+test('a frozen client does not leave the health probe hanging', async () => {
   await assert.rejects(checkConnection({ getState: () => new Promise(() => {}) }, 20), /timed out/);
 });
 
-test('a crashed browser fails the health probe', async () => {
-  await assert.rejects(checkConnection({ getState: async () => { throw new Error('Target closed'); } }), /Target closed/);
+test('a client error fails the health probe', async () => {
+  await assert.rejects(checkConnection({ getState: async () => { throw new Error('Connection closed'); } }), /Connection closed/);
 });
 
 test('malformed/empty model output raises an error so the bot uses regex fallback', async () => {
@@ -94,8 +94,7 @@ test('regex fallback accepts quotes and devotional sign-offs only in the local m
 // With `until`, stops as soon as the output matches it and also resolves with the output and state.
 // `state` is what state.json holds at the start. fetch is faked: each call prints "[alert] <url>".
 // "[events handled]" prints after the events and any work that needs no timer.
-// The same fake stands in for whatsapp-web.js and ./whatsapp-baileys; loading either prints
-// "[loaded] <name>". `env` adds environment variables. `fireTimers` makes the reply delay pass at once.
+// The fake stands in for ./whatsapp-baileys. `env` adds environment variables. `fireTimers` makes the reply delay pass at once.
 async function runBot(events, { config = {}, lookups = {}, state: savedState, until, env = {}, fireTimers } = {}) {
   const deadlineMs = 300;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-startup-test-'));
@@ -116,7 +115,7 @@ class Client extends require('events') {
   async initialize() {
     for (const e of ${JSON.stringify(events)}) {
       if (typeof e === 'string') { this.emit(e, 'x'); continue; }
-      // As in whatsapp-web.js: every message is created, and only an incoming one is also a 'message'.
+      // Every message is created, and only an incoming one is also a 'message'.
       const message = { ...e, reply: async text => console.log('[sent]', e.fromMe ? e.to : e.from, text) };
       this.emit('message_create', message);
       if (!e.fromMe) this.emit('message', message);
@@ -134,12 +133,7 @@ class Client extends require('events') {
   }
 }
 Module._load = function (name, ...rest) {
-  if (name.startsWith('whatsapp-web.js')) {
-    console.log('[loaded]', name);
-    return name.endsWith('package.json') ? load.call(this, name, ...rest) : { Client, LocalAuth: class {} };
-  }
   if (name === './whatsapp-baileys') {
-    console.log('[loaded]', name);
     return { createClient: ({ sessionPath }) => { console.log('[session]', sessionPath); return new Client(); } };
   }
   if (name === 'baileys/package.json') return { version: '0.0.0' };
@@ -150,7 +144,7 @@ Module._load = function (name, ...rest) {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, CONFIG_PATH: file('config.json'), STATE_PATH: file('state.json'),
         HEARTBEAT_PATH: file('heartbeat'), READY_TIMEOUT_MS: String(deadlineMs), GEMINI_API_KEY: '',
-        LOOKUP_TIMEOUT_MS: '100', WHATSAPP_CLIENT: '', DRY_RUN: '', QR_PATH: '', ...env },
+        LOOKUP_TIMEOUT_MS: '100', DRY_RUN: '', QR_PATH: '', ...env },
     });
     let output = '';
     for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output += chunk; });
@@ -315,40 +309,12 @@ describe('the phone alert when WhatsApp unlinks the bot', { concurrency: true },
   });
 });
 
-describe('the choice of WhatsApp client', { concurrency: true }, () => {
-  test('whatsapp-web.js stays the default', async () => {
-    const { output } = await runBot(['qr'], { until: /\[events handled\]/ });
-    assert.match(output, /\[loaded\] whatsapp-web\.js$/m);
-    assert.match(output, /Starting whatsapp-web\.js \d/);
-    assert.match(output, /\[qr file\] .*qr\.png$/m);
-    // The checkout's own path may contain "baileys", so match only what the bot or the fake prints.
-    assert.doesNotMatch(output, /whatsapp-baileys|Starting baileys|DRY RUN/);
-  });
-
-  test('baileys, set by the environment or config, never loads whatsapp-web.js', async () => {
-    const until = /\[events handled\]/;
-    for (const { output } of await Promise.all([
-      runBot(['qr'], { until, env: { WHATSAPP_CLIENT: 'baileys', SESSION_PATH: '/made-up/session', QR_PATH: '/made-up/qr.png' } }),
-      runBot(['qr'], { until, config: { whatsappClient: 'baileys' }, env: { SESSION_PATH: '/made-up/session', QR_PATH: '/made-up/qr.png' } }),
-    ])) {
-      assert.match(output, /\[session\] \/made-up\/session$/m);
-      assert.match(output, /Starting baileys \d/);
-      assert.match(output, /\[qr file\] \/made-up\/qr\.png$/m);
-      assert.doesNotMatch(output, /whatsapp-web/);
-    }
-    // The ready deadline names the client too.
-    const { output } = await runBot([], { until: /exiting for a clean restart/, env: { WHATSAPP_CLIENT: 'baileys' } });
-    assert.match(output, /baileys=\d/);
-    assert.doesNotMatch(output, /whatsapp-web/);
-  });
-
-  test('an unknown client stops the bot with a clear message', async () => {
-    const { exitCode, output } = await runBot(['ready'],
-      { until: /Starting|events handled/, env: { WHATSAPP_CLIENT: 'made-up' } });
-    assert.equal(exitCode, 1, output);
-    assert.match(output, /Unknown WhatsApp client "made-up".*webjs.*baileys/);
-    assert.doesNotMatch(output, /\[loaded\]/);
-  });
+test('the session folder and QR image go where the environment says', async () => {
+  const { output } = await runBot(['qr'], {
+    until: /\[events handled\]/, env: { SESSION_PATH: '/made-up/session', QR_PATH: '/made-up/qr.png' } });
+  assert.match(output, /\[session\] \/made-up\/session$/m);
+  assert.match(output, /Starting baileys \d/);
+  assert.match(output, /\[qr file\] \/made-up\/qr\.png$/m);
 });
 
 describe('dry run', { concurrency: true }, () => {

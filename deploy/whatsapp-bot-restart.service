@@ -1,6 +1,0 @@
-[Unit]
-Description=Scheduled restart of the WhatsApp bot (bounds the headless-Chrome memory leak)
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/systemctl restart whatsapp-bot.service

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-shot setup for GCP e2-micro Ubuntu 22.04 VM.
-# Installs Node 20, Google Chrome, creates app user. Idempotent.
+# Installs Node 20, creates app user. Idempotent.
 set -euo pipefail
 
 APP_USER="botuser"
@@ -10,17 +10,7 @@ echo "==> apt update"
 sudo apt-get update
 
 echo "==> Install base tooling"
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y wget gnupg ca-certificates curl git fonts-liberation
-
-echo "==> Install Google Chrome stable (fast apt package; not snap chromium)"
-if ! command -v google-chrome >/dev/null 2>&1; then
-  wget -qO- https://dl.google.com/linux/linux_signing_key.pub | sudo gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg
-  echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] http://dl.google.com/linux/chrome/deb/ stable main" | sudo tee /etc/apt/sources.list.d/google-chrome.list
-  sudo apt-get update
-  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y google-chrome-stable
-else
-  echo "google-chrome already installed: $(google-chrome --version)"
-fi
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y wget gnupg ca-certificates curl git
 
 echo "==> Install Node.js 20 via NodeSource"
 if ! command -v node >/dev/null 2>&1 || ! node --version | grep -q '^v20'; then
@@ -30,7 +20,7 @@ else
   echo "node $(node --version) already installed"
 fi
 
-echo "==> Enable 2 GB swap (critical for e2-micro 1 GB + Chromium)"
+echo "==> Enable 2 GB swap (the e2-micro has 1 GB of RAM)"
 if ! sudo swapon --show | grep -q /swapfile; then
   sudo fallocate -l 2G /swapfile
   sudo chmod 600 /swapfile
@@ -48,4 +38,4 @@ fi
 sudo mkdir -p "$APP_DIR"
 sudo chown -R "$APP_USER:$APP_USER" "$APP_DIR"
 
-echo "==> Done. google-chrome=$(command -v google-chrome), node=$(node --version)"
+echo "==> Done. node=$(node --version)"

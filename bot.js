@@ -9,10 +9,12 @@ const {
 const { checkConnection } = require('./connection-health');
 const { rawChatId, resolveChatId } = require('./chat-identity');
 const { createUnlinkAlert } = require('./unlink-alert');
+const { createClient } = require('./whatsapp-baileys');
+const { version: baileysVersion } = require('baileys/package.json');
 
 const CONFIG_PATH = process.env.CONFIG_PATH || path.join(__dirname, 'config.json');
 const STATE_PATH = process.env.STATE_PATH || path.join(__dirname, 'state.json');
-const SESSION_PATH = process.env.SESSION_PATH || path.join(__dirname, '.wwebjs_auth');
+const SESSION_PATH = process.env.SESSION_PATH || path.join(__dirname, '.baileys_auth');
 const HEARTBEAT_PATH = process.env.HEARTBEAT_PATH || path.join(__dirname, '.heartbeat');
 
 if (!fs.existsSync(CONFIG_PATH)) {
@@ -26,14 +28,6 @@ if (!config.dadNumber || !config.replyMessage) {
   console.error('config.json must contain "dadNumber" (digits only, with country code) and "replyMessage".');
   process.exit(1);
 }
-
-const clientName = process.env.WHATSAPP_CLIENT || config.whatsappClient || 'webjs';
-if (!['webjs', 'baileys'].includes(clientName)) {
-  console.error(`Unknown WhatsApp client "${clientName}". Set WHATSAPP_CLIENT or "whatsappClient" to "webjs" or "baileys".`);
-  process.exit(1);
-}
-const clientLibrary = clientName === 'baileys' ? 'baileys' : 'whatsapp-web.js';
-const clientVersion = () => require(`${clientLibrary}/package.json`).version;
 
 // Everything runs, but nothing is sent: no WhatsApp message and no phone alert.
 const dryRun = process.env.DRY_RUN === '1';
@@ -175,30 +169,7 @@ function normalizeForEcho(s) {
   return (s || '').trim().toLowerCase().replace(/!+$/, '');
 }
 
-const lowMemoryMode = process.env.LOW_MEMORY === '1' || config.lowMemory === true;
-
-// Each library is loaded only when chosen, so baileys never loads whatsapp-web.js or Chrome.
-function createWhatsAppClient() {
-  if (clientName === 'baileys') return require('./whatsapp-baileys').createClient({ sessionPath: SESSION_PATH });
-
-  const { Client, LocalAuth } = require('whatsapp-web.js');
-  return new Client({
-    authStrategy: new LocalAuth({ dataPath: SESSION_PATH }),
-    // Use current WhatsApp HTML on reconnect rather than replaying a stale cached build.
-    webVersionCache: { type: 'none' },
-    puppeteer: {
-      headless: true,
-      args: [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-gpu',
-        ...(lowMemoryMode ? ['--single-process', '--no-zygote', '--disable-extensions', '--disable-background-networking'] : []),
-      ],
-    },
-  });
-}
-const client = createWhatsAppClient();
+const client = createClient({ sessionPath: SESSION_PATH });
 
 let qrPngPath = process.env.QR_PATH || path.join(__dirname, 'qr.png');
 let qrOpenedOnce = false;
@@ -219,7 +190,7 @@ function startReadyDeadline() {
 }
 function onReadyDeadline() {
   if (!isReady) {
-    console.error(`Did not reach 'ready' within ${(READY_TIMEOUT_MS / 60000).toFixed(1)} min (phase=${startupPhase}, ${clientLibrary}=${clientVersion()}); exiting for a clean restart. Repeated failures require checking client compatibility, not just restarting.`);
+    console.error(`Did not reach 'ready' within ${(READY_TIMEOUT_MS / 60000).toFixed(1)} min (phase=${startupPhase}, baileys=${baileysVersion}); exiting for a clean restart. Repeated failures require checking client compatibility, not just restarting.`);
     process.exit(1);
   }
 }
@@ -254,10 +225,6 @@ client.on('authenticated', () => {
     startReadyDeadline();
   }
   console.log('Authenticated with WhatsApp.');
-});
-
-client.on('loading_screen', percent => {
-  console.log(`WhatsApp loading: ${percent}%`);
 });
 
 client.on('auth_failure', (msg) => {
@@ -375,8 +342,8 @@ process.on('SIGTERM', async () => {
   process.exit(0);
 });
 
-// Probe the browser every minute: the ready event alone cannot detect a later renderer freeze
-// or a lost connection when the library misses its disconnected event. Two failed probes allow
+// Probe WhatsApp every minute: the ready event alone cannot detect a connection that died later
+// without a disconnected event. Two failed probes allow
 // a brief network hiccup before restarting; the external watchdog still handles a frozen Node loop.
 let healthCheckRunning = false;
 let healthFailures = 0;
@@ -400,7 +367,7 @@ async function refreshHealth() {
 }
 setInterval(() => { void refreshHealth(); }, 60 * 1000);
 
-console.log(`Starting ${clientLibrary} ${clientVersion()}.`);
+console.log(`Starting baileys ${baileysVersion}.`);
 client.initialize().catch(err => {
   console.error('WhatsApp initialization failed:', err);
   process.exit(1);

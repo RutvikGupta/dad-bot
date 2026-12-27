@@ -25,26 +25,26 @@ A personal WhatsApp bot that auto-replies **"Good Morning Papa"** when my dad se
 
 **New model order, strongest first (owner's choice):** Helium → 4 Hydrogen → 3.5 Flash-Lite → regex. They answered 5, 4 and 11 of 11 hard cases, all correctly; the rest were "high demand" errors. A busy model costs at most 15 s, and dad's reply waits 2–15 min anyway.
 
-**Startup hang, fixed by an upgrade:** `whatsapp-web.js` 1.34.7 signed in but never reached `ready` on two starts in a row. If the page reloads or finishes syncing before the client listens, it waits forever. **1.34.8** checks for that; the next start was ready in 45 s. The VM also swaps heavily while Chrome loads, and reading its 2.9 GB journal at that moment makes it worse: watch the age of `.heartbeat` instead.
-
-**Chrome replaced by Baileys (owner's choice):** production now runs with `"whatsappClient": "baileys"` in `config.json`. Chrome used most of the 1 GB VM and was behind most of the startup failures below.
+**Chrome replaced by Baileys, then removed (owner's choice):** the bot now talks to WhatsApp directly, with no browser. Chrome used most of the 1 GB VM and was behind most of the startup failures below. The same evening `whatsapp-web.js` 1.34.7 had hung twice before `ready`.
 
 | On the VM | Chrome | Baileys 7.3.1 |
 | --- | --- | --- |
-| Memory after start | about 400 MB | 56 to 91 MB |
+| Memory | about 400 MB | 50 to 100 MB |
 | Ready after a restart | 45 s or more | 2 s |
 
-- `whatsapp-baileys.js` gives `bot.js` the same events and calls as `whatsapp-web.js`, so the greeting rules did not change. It reconnects by itself after short drops. If the link stays down, `bot.js` restarts after two failed health checks (about 2 minutes), which also drops a reply still waiting for its delay.
-- Its session is `.wwebjs_auth/baileys/`. The Chrome session next to it is untouched.
+- `whatsapp-baileys.js` gives `bot.js` the events and calls it had before, so the greeting rules did not change. It reconnects by itself after short drops. If the link stays down, `bot.js` restarts after two failed health checks (about 2 minutes), which also drops a reply still waiting for its delay.
 - **One process per session.** Two bots on the same session keep disconnecting each other.
-- `deploy/whatsapp-bot-next.service` runs a version beside the live one with `DRY_RUN=1` and its own session: it logs what it would send and sends nothing.
-- **To go back to Chrome:** set `whatsappClient` to `webjs` and restart. Chrome's own linked session must still be valid, otherwise it shows a QR code.
+- `DRY_RUN=1` runs everything and sends nothing; the log shows what it would send. To try a version on the VM, run it from another folder with its own `SESSION_PATH`, `STATE_PATH`, `HEARTBEAT_PATH` and `QR_PATH`.
+- The daily restart is gone: it only limited Chrome's memory leak.
+- The last version with Chrome is commit `3331b7a`.
 
 **Known gap, now closed:** the bot sat unlinked for 12 days because nobody was told. With `ntfyTopic` set, it sends one phone alert and a daily reminder.
 
-**To relink:** open `/opt/whatsapp-bot/qr.png` (it is replaced about every 20 seconds) and scan it in WhatsApp → Settings → Linked Devices. Backup: `/opt/whatsapp-bot-backup-20261227/` (root-only).
+**To relink:** open `/opt/whatsapp-bot/qr.png` (it is replaced about every 20 seconds) and scan it in WhatsApp → Settings → Linked Devices.
 
 **After any relink:** test with a message that arrives after the bot's first restart, not only right after the scan.
+
+> Everything below up to "What it does" is history from the Chrome version (`whatsapp-web.js`).
 
 ## Previous iteration — September 23, 2026
 
@@ -143,16 +143,15 @@ Bot:  (fresh day → replies) → "Good Morning Papa"
 
 | Layer | Choice | Why |
 |---|---|---|
-| **Runtime** | Node.js 20 LTS | Matches the whatsapp-web.js client's supported range |
-| **WhatsApp client** | [`whatsapp-web.js`](https://github.com/pedroslopez/whatsapp-web.js) | Most mature unofficial JS client; uses real Chromium to drive WhatsApp Web protocol |
-| **Browser** | Google Chrome stable (apt package) | Replaced Ubuntu's `chromium-browser` (a slow snap); `google-chrome-stable` installs fast and plays nice with Puppeteer |
+| **Runtime** | Node.js 20 LTS | Baileys needs 20 or newer |
+| **WhatsApp client** | [`baileys`](https://github.com/WhiskeySockets/Baileys) | Talks to WhatsApp over a WebSocket, no browser; small enough for a 1 GB VM |
 | **Intent classification** | Helium → 4 Hydrogen → 3.5 Flash-Lite fallback chain ([@google/genai](https://www.npmjs.com/package/@google/genai)) | Text greetings, multilingual quotes, scripture, affirmations, and blessings; each model attempt bounded, next model on 503/429/timeout |
 | **Fallback classifier** | Hand-tuned regex (Unicode-aware) | Fires only when every model fails; also accepts quotes and devotional sign-offs in the local morning |
 | **Process manager** | systemd | Auto-restart on crash, boot-persistence, cgroup memory limits |
 | **Host** | GCP e2-micro (Always Free, us-central1-a) | 1 vCPU shared, 1 GB RAM, 30 GB disk, $0/mo forever |
-| **OS** | Ubuntu 22.04 LTS | Google's default image, widely documented, good Chrome support |
+| **OS** | Ubuntu 22.04 LTS | Google's default image, widely documented |
 | **Linked auth** | WhatsApp Linked Devices (QR scan once, session persisted) | My phone can be offline; bot stays logged in |
-| **Supervision** | systemd `Restart=always` + cgroup `MemoryMax=800M` + 2 GB swap + nightly-restart & heartbeat-watchdog timers | Self-healing: OOM-kill→restart, daily leak-bounding, and hang detection (see June 2026 iteration) |
+| **Supervision** | systemd `Restart=always` + cgroup `MemoryMax=350M` + 2 GB swap + heartbeat-watchdog timer | Self-healing: OOM-kill→restart and hang detection (see June 2026 iteration) |
 
 **Total monthly cost:** **$0.** Always Free compute + ~30 Gemini calls/month well under the free quota.
 
@@ -164,13 +163,8 @@ Bot:  (fresh day → replies) → "Good Morning Papa"
                         WhatsApp servers
                               │
                               ▼
-                    ┌──────────────────┐
-                    │ Google Chrome    │  ← headless, driven by Puppeteer
-                    │ /usr/bin/google- │
-                    │ chrome-stable    │
-                    └──────────────────┘
-                              │
-                   whatsapp-web.js protocol
+                    whatsapp-baileys.js
+                    (WebSocket, no browser)
                               │
                               ▼
 ┌─────────────────────────────────────────────────────────┐
@@ -201,17 +195,16 @@ Bot:  (fresh day → replies) → "Good Morning Papa"
 │  └────────────────────┘    └────────────────────────┘   │
 │                                                         │
 │                                                         │
-│  Persistent state: .wwebjs_auth/  (WhatsApp session)    │
+│  Persistent state: .baileys_auth/ (WhatsApp session)    │
 │                    state.json     (per-chat last reply) │
 └─────────────────────────────────────────────────────────┘
                               │
                               ▼
                  systemd (whatsapp-bot.service)
                    • Restart=always (+ cgroup OOM-kill)
-                   • MemoryMax=800M, MemoryHigh=650M
+                   • MemoryMax=350M, MemoryHigh=250M
                    • 2 GB swap backing
                    • watchdog.timer  → restart if frozen
-                   • restart.timer   → nightly recycle (14:00 UTC)
                               │
                               ▼
                      Ubuntu 22.04 on GCP e2-micro
@@ -248,25 +241,24 @@ My own number is set as `testNumber` in config. The bot listens to `message_crea
 
 ### Supervision & memory safety
 
-Steady state is ~550 MB. The supervision is layered so the bot self-heals from both crashes *and* hangs (see the June 2026 iteration for why the original setup silently died):
+Steady state is 50 to 100 MB. The supervision is layered so the bot self-heals from both crashes *and* hangs (see the June 2026 iteration for why the original setup silently died):
 
 ```
 # whatsapp-bot.service
 Restart=always     # recover crashes AND clean exits (was on-failure)
-MemoryHigh=650M    # soft throttle — kernel reclaims aggressively
-MemoryMax=800M     # hard cap — cgroup OOM-kills the service, then Restart= revives it.
+MemoryHigh=250M    # soft throttle — kernel reclaims aggressively
+MemoryMax=350M     # hard cap — cgroup OOM-kills the service, then Restart= revives it.
                    #   Kept < 958M total RAM so the HOST stays reachable when the bot balloons.
-MemorySwapMax=1G   # cap swap so a runaway doesn't thrash disk
+MemorySwapMax=200M # cap swap so a runaway doesn't thrash disk
 OOMPolicy=kill     # on cgroup OOM, kill & let systemd restart
 StartLimitBurst=5  # stop restarting after 5 failures in 5min (anti auth-hammer);
                    #   the watchdog reset-faileds past this, so it can't permanently kill the bot
 ```
 
-Two timers back this up:
-- **`whatsapp-bot-restart.timer`** — nightly `systemctl restart` at 14:00 UTC. Bounds the slow Chrome leak before it ever reaches the cap. `Persistent=true` so a missed run (box off) fires on next boot.
+One timer backs this up:
 - **`whatsapp-bot-watchdog.timer`** — every 2 min runs `deploy/check-heartbeat.sh`, which restarts the bot if the `.heartbeat` file is stale >5 min, or if the unit is inactive/failed. This catches freezes that `Restart=` is blind to (the process is alive, just not working).
 
-**Heartbeat measures WhatsApp-readiness, not just node-liveness** (learned the hard way — see case study #11). `bot.js` writes the heartbeat every 60 s **only while `isReady` is true** (set on the `ready` event, cleared on `disconnected`). A client that authenticates but stalls before `ready` therefore lets the heartbeat go stale → the watchdog restarts it. As a faster backstop, `bot.js` also `process.exit(1)`s if it doesn't reach `ready` within `READY_TIMEOUT_MS` (default 4 min), so systemd restarts a stalled reconnect immediately instead of waiting for the nightly timer.
+**Heartbeat measures WhatsApp-readiness, not just node-liveness** (learned the hard way — see case study #11). `bot.js` writes the heartbeat every 60 s **only while `isReady` is true** (set on the `ready` event, cleared on `disconnected`). A client that authenticates but stalls before `ready` therefore lets the heartbeat go stale → the watchdog restarts it. As a faster backstop, `bot.js` also `process.exit(1)`s if it doesn't reach `ready` within `READY_TIMEOUT_MS` (default 4 min), so systemd restarts a stalled reconnect immediately.
 
 ### Reply timing
 
@@ -279,6 +271,8 @@ When the bot replies "Good Morning Papa" in a self-chat, that outgoing message f
 ---
 
 ## Deployment journey (case study)
+
+> History. Sections 5 to 7 are about Chrome, which the bot no longer uses.
 
 This was built iteratively in one ~3-hour Claude Code session. The path tells a better story than the polished final state.
 
@@ -405,43 +399,31 @@ Why nothing recovered it sooner — all three nets were blind to "alive but not 
 ├── connection-health.js            # live WhatsApp state probe
 ├── chat-identity.js                # resolves @lid chats to phone-number IDs
 ├── unlink-alert.js                 # ntfy phone alert when unlinked
-├── package.json                    # deps: whatsapp-web.js, @google/genai, qrcode-terminal, qrcode
+├── whatsapp-baileys.js             # WhatsApp connection (Baileys)
+├── package.json                    # deps: baileys, @google/genai, qrcode-terminal, qrcode
 ├── package-lock.json
 ├── config.json                     # dadNumber, testNumber, replyMessage, tz, geminiApiKey (gitignored)
 ├── config.example.json             # template with placeholders
 ├── state.json                      # { lastReplyByChat: { "<chatId>": "YYYY-MM-DD" }, unlinkAlertAt? }
-├── .wwebjs_auth/                   # WhatsApp session (gitignored)
+├── .baileys_auth/                  # WhatsApp session (gitignored)
 ├── .gitignore
 ├── README.md                       # (this file)
 ├── test-gemini-classifier.js       # standalone Gemini accuracy harness
 ├── test-reliability.js             # offline tests (npm test)
 ├── test-unlink-alert.js            # offline tests (npm test)
+├── test-whatsapp-baileys.js        # offline tests (npm test)
 ├── qr.png                          # auto-generated on first link
 ├── Dockerfile                      # (unused in final deploy; kept for portability)
 ├── docker-compose.yml              # (unused; alternate local-run path)
 ├── fly.toml                        # (vestigial; we chose GCP, not Fly)
 └── deploy/
-    ├── setup-vm.sh                      # idempotent VM bootstrap (apt, chrome, node, swap, user)
-    ├── whatsapp-bot.service             # systemd unit: Restart=always, MemoryMax=800M
-    ├── whatsapp-bot-restart.service     # oneshot: systemctl restart whatsapp-bot
-    ├── whatsapp-bot-restart.timer       # nightly recycle at 14:00 UTC (bounds Chrome leak)
+    ├── setup-vm.sh                      # idempotent VM bootstrap (apt, node, swap, user)
+    ├── whatsapp-bot.service             # systemd unit: Restart=always, MemoryMax=350M
     ├── whatsapp-bot-watchdog.service    # oneshot: runs check-heartbeat.sh
     ├── whatsapp-bot-watchdog.timer      # every 2 min liveness check
     ├── check-heartbeat.sh               # restarts bot if .heartbeat stale or unit down
     └── keepalive.sh                     # (Oracle-only; unused on GCP)
 ```
-
-### Key code sections in `bot.js`
-
-| Concern | Location |
-|---|---|
-| Config + chat ID setup | lines 1–30 |
-| Regex fallback pattern | line 30 |
-| Gemini client init + `isGoodMorningMessage()` | lines 32–80 |
-| State persistence + per-chat helpers | lines 82–110 |
-| Puppeteer launch | lines 124–140 |
-| `handleCandidate()` — the core handler | lines 178–230 |
-| Event wiring (`message`, `message_create`) | lines 245–260 |
 
 ---
 
@@ -477,17 +459,17 @@ vim ~/whatsapp-goodmorning-bot/bot.js
 
 # Upload all runtime modules + dependency manifests:
 scp -i ~/.ssh/whatsapp_bot_oracle bot.js greeting-classifier.js connection-health.js \
-  chat-identity.js unlink-alert.js package.json package-lock.json rutvik@<VM_PUBLIC_IP>:/tmp/
+  chat-identity.js unlink-alert.js whatsapp-baileys.js package.json package-lock.json rutvik@<VM_PUBLIC_IP>:/tmp/
 ssh -i ~/.ssh/whatsapp_bot_oracle rutvik@<VM_PUBLIC_IP> \
   'set -e
    sudo systemctl stop whatsapp-bot-watchdog.timer
    trap "sudo systemctl start whatsapp-bot; sudo systemctl start whatsapp-bot-watchdog.timer" EXIT
    sudo systemctl stop whatsapp-bot
-   for f in bot.js greeting-classifier.js connection-health.js chat-identity.js unlink-alert.js package.json package-lock.json; do
+   for f in bot.js greeting-classifier.js connection-health.js chat-identity.js unlink-alert.js whatsapp-baileys.js package.json package-lock.json; do
      sudo install -o botuser -g botuser -m 644 "/tmp/$f" "/opt/whatsapp-bot/$f"
    done
    cd /opt/whatsapp-bot
-   sudo -u botuser env PUPPETEER_SKIP_DOWNLOAD=true PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true npm ci --omit=dev'
+   sudo -u botuser env HOME=/home/botuser npm ci --omit=dev --ignore-scripts'
 ```
 
 ### Update config (dad's number, reply message, API key)
@@ -507,27 +489,19 @@ sudo -u botuser bash -c 'echo "{}" > /opt/whatsapp-bot/state.json'
 
 ### Re-link WhatsApp (if session dies)
 
+When WhatsApp unlinks the bot, it clears its own session and shows a QR code. Copy the image and scan it (WhatsApp → Settings → Linked Devices); it is replaced about every 20 seconds.
+
 ```bash
-# Stop bot
-sudo systemctl stop whatsapp-bot
-
-# Clear session
-sudo rm -rf /opt/whatsapp-bot/.wwebjs_auth
-
-# Start bot interactively (not via systemd) to see QR
-sudo -u botuser bash -c 'cd /opt/whatsapp-bot && node bot.js'
-# Scan QR from phone
-# Ctrl-C
-
-# Restart under systemd
-sudo systemctl start whatsapp-bot
+scp -i ~/.ssh/whatsapp_bot_oracle rutvik@<VM_PUBLIC_IP>:/opt/whatsapp-bot/qr.png . && open qr.png
 ```
+
+To force a new link, stop the bot, delete `/opt/whatsapp-bot/.baileys_auth`, and start it again.
 
 ### Monitor memory
 
 ```bash
 sudo systemctl status whatsapp-bot | grep Memory
-# Should show: Memory: ~550M (high: 650.0M max: 800.0M swap max: 1.0G available: ~250M)
+# Should show: Memory: 50 to 100M (high: 250.0M max: 350.0M swap max: 200.0M)
 
 sudo cat /sys/fs/cgroup/system.slice/whatsapp-bot.service/memory.current
 ```
@@ -535,7 +509,7 @@ sudo cat /sys/fs/cgroup/system.slice/whatsapp-bot.service/memory.current
 ### Check supervision (timers + watchdog)
 
 ```bash
-systemctl list-timers 'whatsapp-bot-*'        # next/last run of restart + watchdog timers
+systemctl list-timers 'whatsapp-bot-*'        # next/last run of the watchdog timer
 sudo journalctl -t wa-watchdog -n 20          # watchdog actions are logged here
 stat -c %y /opt/whatsapp-bot/.heartbeat       # should update every ~60s while healthy
 ```
@@ -590,10 +564,10 @@ Accepted false positives (bounded by once-per-day cap): `tomorrow morning let's 
 
 ## Risks and caveats
 
-- **WhatsApp ToS.** `whatsapp-web.js` drives WhatsApp Web, which technically violates WhatsApp's Terms of Service. Risk on a light personal-use bot that replies ≤1 time per day is low but non-zero. Don't link a business-critical WhatsApp number.
+- **WhatsApp ToS.** Baileys acts as a linked WhatsApp Web device, which technically violates WhatsApp's Terms of Service. Risk on a light personal-use bot that replies ≤1 time per day is low but non-zero. Don't link a business-critical WhatsApp number.
 - **Linked Devices session expiry.** If I don't use WhatsApp on my phone for ~30 days, WhatsApp auto-unlinks all devices. Bot will need re-linking via QR.
 - **Gemini free-tier quota.** Per model and small: `gemini-2.5-flash-lite` is 10 RPM / 20 per day (September 2026). Dad's messages need only a few calls a day, but a live test run can use up a model's day. The fallback chain spreads load across models, and Gemma 4's quota is much larger. Free-tier models also get throttled first under "high demand" (503s).
-- **e2-micro memory headroom is tight.** 550 MB steady on a 958 MB box. A slow Chrome leak over days *did* take it down once (June 2026) — and as a silent *hang*, not a clean crash, so the old `Restart=on-failure` missed it entirely. Now mitigated by `Restart=always` + `MemoryMax=800M` (clean OOM-kill) + nightly recycle + heartbeat watchdog. If memory pressure ever returns despite this, the real fix is migrating to the Oracle ARM free tier (24 GB RAM).
+- **Unofficial client.** WhatsApp can change its protocol, and then `baileys` needs a deliberate update; no restart fixes that.
 - **Billing lock-in.** Always Free stays free as long as you stay within quotas. One accidental VM spin-up in a non-free region would start billing. The bot is configured to stay in us-central1-a which is always-free-eligible.
 
 ---
@@ -605,9 +579,9 @@ If you're an AI agent asked to make changes here:
 1. **Start by reading `bot.js` end-to-end.** Then read the local modules it requires.
 2. **The bot is running on a remote VM.** Local changes only reach it via the scp + restart flow documented above. Don't assume `npm start` locally affects production.
 3. **Config contains a secret** (`geminiApiKey`). Don't commit it, don't log it, don't share it in Slack messages. Config file is `chmod 600` on the VM.
-4. **Session data lives in `.wwebjs_auth/`.** Don't delete unless you intend to re-link WhatsApp. The session is tied to a single WhatsApp account; a second bot instance using the same session will be kicked out.
+4. **Session data lives in `.baileys_auth/`.** Don't delete unless you intend to re-link WhatsApp. The session is tied to a single WhatsApp account; a second bot instance using the same session will be kicked out.
 5. **Test in self-chat first.** The bot monitors both dad's chat (production) and my self-chat (test mode, no once-per-day cap). Self-chat is for verifying behavior. Dad's chat is real.
-6. **Memory is the main constraint.** 800 MB hard cap on a 958 MB box. If you add a feature, benchmark memory before deploying. A leak here doesn't just crash — it can *hang* the whole VM (see case study #10), so the supervision (Restart=always + nightly restart + heartbeat watchdog) matters; don't remove it.
+6. **The VM has 1 GB of RAM.** The bot is capped at 350 MB. A leak on this box once hung the whole VM (case study #10), so keep the memory caps and the heartbeat watchdog.
 7. **Date handling is timezone-sensitive.** Dad is in India, I'm in Toronto. The once-per-day boundary is Asia/Kolkata midnight (dad's day), not mine.
 8. **Fallback matters.** When a model fails (rate limit, network, 503), the next model in the chain is tried, and the regex takes over if all fail. Don't break that path by accident. Check logs for `failed (HTTP 503)` before blaming the prompt.
 

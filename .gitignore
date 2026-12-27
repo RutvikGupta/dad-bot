@@ -1,8 +1,7 @@
 node_modules/
 config.json
 state.json
-.wwebjs_auth/
-.wwebjs_cache/
+.baileys_auth/
 *.log
 .DS_Store
 .env

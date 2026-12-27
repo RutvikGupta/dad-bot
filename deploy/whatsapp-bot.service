@@ -13,8 +13,6 @@ Type=simple
 User=botuser
 WorkingDirectory=/opt/whatsapp-bot
 Environment=NODE_ENV=production
-Environment=PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
-Environment=PUPPETEER_EXECUTABLE_PATH=/usr/bin/google-chrome-stable
 ExecStart=/usr/bin/node /opt/whatsapp-bot/bot.js
 # Restart=always (not on-failure): also recover clean exits, and pair with the cgroup OOM-kill below
 # so a memory balloon becomes a self-healing restart instead of a host-wide swap-thrash that hangs
@@ -23,14 +21,12 @@ Restart=always
 RestartSec=15s
 StandardOutput=journal
 StandardError=journal
-# Memory caps for the 1 GB free-tier VM (958 MB usable):
-#   MemoryHigh = soft throttle — kernel reclaims aggressively above this
-#   MemoryMax  = hard cap — cgroup OOM-kills the service if exceeded, then Restart= brings it back
-# Kept well below total RAM (was 900M ~= whole box, so the HOST thrashed before the cgroup ever acted
-# and even sshd became unresponsive). 800M leaves headroom for the OS so the box stays reachable.
-MemoryHigh=650M
-MemoryMax=800M
-MemorySwapMax=1G
+# Memory caps for the 1 GB VM. The bot uses 50 to 100 MB (104 MB at its peak, while linking).
+#   MemoryHigh = soft throttle: the kernel reclaims aggressively above this
+#   MemoryMax  = hard cap: the service is OOM-killed above this, then Restart= brings it back
+MemoryHigh=250M
+MemoryMax=350M
+MemorySwapMax=200M
 OOMPolicy=kill
 
 [Install]

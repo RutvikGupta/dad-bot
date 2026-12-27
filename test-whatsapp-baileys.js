@@ -261,14 +261,13 @@ describe('connection lifecycle', () => {
     assert.equal(fake.sockets.length, socketsAtTimeout);
   });
 
-  test('logout clears only the baileys subfolder, preserves sibling Chrome session, emits disconnected, and does not reconnect', async t => {
+  test('logout clears only the baileys subfolder, leaves other files alone, emits disconnected, and does not reconnect', async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const { dir, fake, client } = makeTempClient(t);
 
-    // Simulate an existing Chrome whatsapp-web.js session beside the Baileys subfolder.
-    const chromeDir = path.join(dir, 'session');
-    fs.mkdirSync(chromeDir, { recursive: true });
-    fs.writeFileSync(path.join(chromeDir, 'keep.txt'), 'chrome-session');
+    const otherDir = path.join(dir, 'other');
+    fs.mkdirSync(otherDir, { recursive: true });
+    fs.writeFileSync(path.join(otherDir, 'keep.txt'), 'keep me');
 
     const disconnects = [];
     client.on('disconnected', reason => disconnects.push(reason));
@@ -286,7 +285,7 @@ describe('connection lifecycle', () => {
     await waitFor(() => disconnects.length === 1);
     assert.deepEqual(disconnects, ['LOGGED_OUT']);
     assert.equal(fs.existsSync(path.join(dir, 'baileys')), false);
-    assert.equal(fs.readFileSync(path.join(chromeDir, 'keep.txt'), 'utf8'), 'chrome-session');
+    assert.equal(fs.readFileSync(path.join(otherDir, 'keep.txt'), 'utf8'), 'keep me');
 
     t.mock.timers.tick(5 * MINUTE);
     await flushMicrotasks();
