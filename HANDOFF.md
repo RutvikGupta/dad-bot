@@ -6,7 +6,23 @@ A personal WhatsApp bot that auto-replies **"Good Morning Papa"** when my dad se
 
 ---
 
-## Latest iteration — September 23, 2026
+## Latest iteration — December 27, 2026
+
+**Symptom:** no replies after December 15.
+
+**Root cause:** WhatsApp ended the linked-device session at 11:45 UTC on December 15 (health check state `OPENING`, then a QR code on the next clean start). The logs do not show why. The code and the model chain were fine: that morning's greeting was answered. Only a new QR scan fixes this.
+
+**Second fault, now fixed:** while waiting for a scan, the bot restarted every 4 minutes. The `ready` deadline kept running, and the missing heartbeat would also have triggered the watchdog. A scan made late in that window could be killed halfway.
+
+- A QR code now stops the `ready` deadline and refreshes the heartbeat, so the bot waits for the scan. If new codes stop coming, the watchdog still restarts it after 5 minutes.
+- After the scan, the full 4-minute deadline starts again, so a stalled load still restarts.
+- `test-reliability.js` runs the real `bot.js` against a fake client for these cases.
+
+**Known gap:** nothing tells the owner when the bot is unlinked. It sat unlinked for 12 days.
+
+**To relink:** open `/opt/whatsapp-bot/qr.png` (it is replaced about every 20 seconds) and scan it in WhatsApp → Settings → Linked Devices. Backup: `/opt/whatsapp-bot-backup-20261227/` (root-only).
+
+## Previous iteration — September 23, 2026
 
 **Symptom:** dad's daily quotes went unanswered on September 22 and 23. It looked like the prompt didn't recognize the new style: bilingual English/Hindi Bhagavad Gita verses ending in "Jai Shri Krishna".
 
@@ -26,7 +42,7 @@ A personal WhatsApp bot that auto-replies **"Good Morning Papa"** when my dad se
 
 **Recommendation:** enabling billing on the Gemini API key's project would remove the 20/day caps and get priority during "high demand" spikes. At 1–5 calls/day the cost is negligible. This is the owner's decision.
 
-## Previous iteration — September 18, 2026
+## Earlier iteration — September 18, 2026
 
 **Incident:** `whatsapp-web.js` 1.34.6 authenticated but never emitted `ready` after the September 14 daily restart. The four-minute startup deadline correctly restarted the process, but restarting the same incompatible client could not repair it. The VM had adequate memory and disk; this was not the earlier OOM incident. Logs showed the last successful reply on September 14.
 
