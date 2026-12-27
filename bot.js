@@ -1,4 +1,3 @@
-const { Client, LocalAuth } = require('whatsapp-web.js');
 const qrcodeTerminal = require('qrcode-terminal');
 const QRCode = require('qrcode');
 const { execFile } = require('child_process');
@@ -27,6 +26,18 @@ if (!config.dadNumber || !config.replyMessage) {
   console.error('config.json must contain "dadNumber" (digits only, with country code) and "replyMessage".');
   process.exit(1);
 }
+
+const clientName = process.env.WHATSAPP_CLIENT || config.whatsappClient || 'webjs';
+if (!['webjs', 'baileys'].includes(clientName)) {
+  console.error(`Unknown WhatsApp client "${clientName}". Set WHATSAPP_CLIENT or "whatsappClient" to "webjs" or "baileys".`);
+  process.exit(1);
+}
+const clientLibrary = clientName === 'baileys' ? 'baileys' : 'whatsapp-web.js';
+const clientVersion = () => require(`${clientLibrary}/package.json`).version;
+
+// Everything runs, but nothing is sent: no WhatsApp message and no phone alert.
+const dryRun = process.env.DRY_RUN === '1';
+if (dryRun) console.log('DRY RUN: no WhatsApp message or phone alert will be sent.');
 
 const dadChatId = String(config.dadNumber).replace(/\D/g, '') + '@c.us';
 const testChatId = config.testNumber
@@ -113,7 +124,7 @@ function recordReply(chatId, today) {
 }
 
 const unlinkAlert = createUnlinkAlert({
-  topic: config.ntfyTopic,
+  topic: dryRun ? undefined : config.ntfyTopic,
   loadAlertAt: () => loadState().unlinkAlertAt,
   saveAlertAt: ms => saveState({ ...loadState(), unlinkAlertAt: ms }),
 });
@@ -166,23 +177,30 @@ function normalizeForEcho(s) {
 
 const lowMemoryMode = process.env.LOW_MEMORY === '1' || config.lowMemory === true;
 
-const client = new Client({
-  authStrategy: new LocalAuth({ dataPath: SESSION_PATH }),
-  // Use current WhatsApp HTML on reconnect rather than replaying a stale cached build.
-  webVersionCache: { type: 'none' },
-  puppeteer: {
-    headless: true,
-    args: [
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-gpu',
-      ...(lowMemoryMode ? ['--single-process', '--no-zygote', '--disable-extensions', '--disable-background-networking'] : []),
-    ],
-  },
-});
+// Each library is loaded only when chosen, so baileys never loads whatsapp-web.js or Chrome.
+function createWhatsAppClient() {
+  if (clientName === 'baileys') return require('./whatsapp-baileys').createClient({ sessionPath: SESSION_PATH });
 
-let qrPngPath = path.join(__dirname, 'qr.png');
+  const { Client, LocalAuth } = require('whatsapp-web.js');
+  return new Client({
+    authStrategy: new LocalAuth({ dataPath: SESSION_PATH }),
+    // Use current WhatsApp HTML on reconnect rather than replaying a stale cached build.
+    webVersionCache: { type: 'none' },
+    puppeteer: {
+      headless: true,
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-gpu',
+        ...(lowMemoryMode ? ['--single-process', '--no-zygote', '--disable-extensions', '--disable-background-networking'] : []),
+      ],
+    },
+  });
+}
+const client = createWhatsAppClient();
+
+let qrPngPath = process.env.QR_PATH || path.join(__dirname, 'qr.png');
 let qrOpenedOnce = false;
 
 // "node alive" (heartbeat ticking) is NOT the same as "WhatsApp connected". A reconnect can
@@ -201,7 +219,7 @@ function startReadyDeadline() {
 }
 function onReadyDeadline() {
   if (!isReady) {
-    console.error(`Did not reach 'ready' within ${(READY_TIMEOUT_MS / 60000).toFixed(1)} min (phase=${startupPhase}, whatsapp-web.js=${require('whatsapp-web.js/package.json').version}); exiting for a clean restart. Repeated failures require checking client compatibility, not just restarting.`);
+    console.error(`Did not reach 'ready' within ${(READY_TIMEOUT_MS / 60000).toFixed(1)} min (phase=${startupPhase}, ${clientLibrary}=${clientVersion()}); exiting for a clean restart. Repeated failures require checking client compatibility, not just restarting.`);
     process.exit(1);
   }
 }
@@ -311,6 +329,10 @@ async function handleCandidate(message, { viaSelf }) {
 
     setTimeout(async () => {
       try {
+        if (dryRun) {
+          console.log(`[${new Date().toISOString()}] [dry run] Would have sent "${replyText}" to ${chatId}.`);
+          return;
+        }
         if (viaSelf) {
           await client.sendMessage(rawChatId(message), replyText);
         } else {
@@ -378,7 +400,7 @@ async function refreshHealth() {
 }
 setInterval(() => { void refreshHealth(); }, 60 * 1000);
 
-console.log(`Starting whatsapp-web.js ${require('whatsapp-web.js/package.json').version}.`);
+console.log(`Starting ${clientLibrary} ${clientVersion()}.`);
 client.initialize().catch(err => {
   console.error('WhatsApp initialization failed:', err);
   process.exit(1);

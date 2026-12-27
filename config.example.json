@@ -4,5 +4,6 @@
   "timezone": "Asia/Kolkata",
   "replyOncePerDay": true,
   "testMode": false,
+  "whatsappClient": "webjs",
   "ntfyTopic": ""
 }

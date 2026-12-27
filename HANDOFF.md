@@ -27,6 +27,19 @@ A personal WhatsApp bot that auto-replies **"Good Morning Papa"** when my dad se
 
 **Startup hang, fixed by an upgrade:** `whatsapp-web.js` 1.34.7 signed in but never reached `ready` on two starts in a row. If the page reloads or finishes syncing before the client listens, it waits forever. **1.34.8** checks for that; the next start was ready in 45 s. The VM also swaps heavily while Chrome loads, and reading its 2.9 GB journal at that moment makes it worse: watch the age of `.heartbeat` instead.
 
+**Chrome replaced by Baileys (owner's choice):** production now runs with `"whatsappClient": "baileys"` in `config.json`. Chrome used most of the 1 GB VM and was behind most of the startup failures below.
+
+| On the VM | Chrome | Baileys 7.3.1 |
+| --- | --- | --- |
+| Memory after start | about 400 MB | 56 to 91 MB |
+| Ready after a restart | 45 s or more | 2 s |
+
+- `whatsapp-baileys.js` gives `bot.js` the same events and calls as `whatsapp-web.js`, so the greeting rules did not change. It reconnects by itself after short drops. If the link stays down, `bot.js` restarts after two failed health checks (about 2 minutes), which also drops a reply still waiting for its delay.
+- Its session is `.wwebjs_auth/baileys/`. The Chrome session next to it is untouched.
+- **One process per session.** Two bots on the same session keep disconnecting each other.
+- `deploy/whatsapp-bot-next.service` runs a version beside the live one with `DRY_RUN=1` and its own session: it logs what it would send and sends nothing.
+- **To go back to Chrome:** set `whatsappClient` to `webjs` and restart. Chrome's own linked session must still be valid, otherwise it shows a QR code.
+
 **Known gap, now closed:** the bot sat unlinked for 12 days because nobody was told. With `ntfyTopic` set, it sends one phone alert and a daily reminder.
 
 **To relink:** open `/opt/whatsapp-bot/qr.png` (it is replaced about every 20 seconds) and scan it in WhatsApp → Settings → Linked Devices. Backup: `/opt/whatsapp-bot-backup-20261227/` (root-only).

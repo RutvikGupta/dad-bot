@@ -94,7 +94,9 @@ test('regex fallback accepts quotes and devotional sign-offs only in the local m
 // With `until`, stops as soon as the output matches it and also resolves with the output and state.
 // `state` is what state.json holds at the start. fetch is faked: each call prints "[alert] <url>".
 // "[events handled]" prints after the events and any work that needs no timer.
-async function runBot(events, { config = {}, lookups = {}, state: savedState, until } = {}) {
+// The same fake stands in for whatsapp-web.js and ./whatsapp-baileys; loading either prints
+// "[loaded] <name>". `env` adds environment variables. `fireTimers` makes the reply delay pass at once.
+async function runBot(events, { config = {}, lookups = {}, state: savedState, until, env = {}, fireTimers } = {}) {
   const deadlineMs = 300;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-startup-test-'));
   try {
@@ -106,6 +108,10 @@ const Module = require('module');
 const load = Module._load;
 const lookups = ${JSON.stringify(lookups)};
 globalThis.fetch = async url => { console.log('[alert]', url); return { ok: true, status: 200 }; };
+if (${Boolean(fireTimers)}) {
+  const wait = setTimeout;
+  globalThis.setTimeout = (fn, ms, ...args) => wait(fn, ms >= 60000 ? 0 : ms, ...args);
+}
 class Client extends require('events') {
   async initialize() {
     for (const e of ${JSON.stringify(events)}) {
@@ -128,15 +134,23 @@ class Client extends require('events') {
   }
 }
 Module._load = function (name, ...rest) {
-  if (name === 'whatsapp-web.js') return { Client, LocalAuth: class {} };
-  if (name === 'qrcode') return { toFile: async () => { throw new Error('stubbed'); } };
+  if (name.startsWith('whatsapp-web.js')) {
+    console.log('[loaded]', name);
+    return name.endsWith('package.json') ? load.call(this, name, ...rest) : { Client, LocalAuth: class {} };
+  }
+  if (name === './whatsapp-baileys') {
+    console.log('[loaded]', name);
+    return { createClient: ({ sessionPath }) => { console.log('[session]', sessionPath); return new Client(); } };
+  }
+  if (name === 'baileys/package.json') return { version: '0.0.0' };
+  if (name === 'qrcode') return { toFile: async file => { console.log('[qr file]', file); throw new Error('stubbed'); } };
   return load.call(this, name, ...rest);
 };`);
     const child = spawn(process.execPath, ['-r', file('stub.js'), path.join(__dirname, 'bot.js')], {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, CONFIG_PATH: file('config.json'), STATE_PATH: file('state.json'),
         HEARTBEAT_PATH: file('heartbeat'), READY_TIMEOUT_MS: String(deadlineMs), GEMINI_API_KEY: '',
-        LOOKUP_TIMEOUT_MS: '100' },
+        LOOKUP_TIMEOUT_MS: '100', WHATSAPP_CLIENT: '', DRY_RUN: '', QR_PATH: '', ...env },
     });
     let output = '';
     for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output += chunk; });
@@ -298,6 +312,65 @@ describe('the phone alert when WhatsApp unlinks the bot', { concurrency: true },
     const { output, state } = await runBot(['qr'], { until });
     assert.deepEqual(alerts(output), []);
     assert.deepEqual(state, { lastReplyByChat: {} });
+  });
+});
+
+describe('the choice of WhatsApp client', { concurrency: true }, () => {
+  test('whatsapp-web.js stays the default', async () => {
+    const { output } = await runBot(['qr'], { until: /\[events handled\]/ });
+    assert.match(output, /\[loaded\] whatsapp-web\.js$/m);
+    assert.match(output, /Starting whatsapp-web\.js \d/);
+    assert.match(output, /\[qr file\] .*qr\.png$/m);
+    // The checkout's own path may contain "baileys", so match only what the bot or the fake prints.
+    assert.doesNotMatch(output, /whatsapp-baileys|Starting baileys|DRY RUN/);
+  });
+
+  test('baileys, set by the environment or config, never loads whatsapp-web.js', async () => {
+    const until = /\[events handled\]/;
+    for (const { output } of await Promise.all([
+      runBot(['qr'], { until, env: { WHATSAPP_CLIENT: 'baileys', SESSION_PATH: '/made-up/session', QR_PATH: '/made-up/qr.png' } }),
+      runBot(['qr'], { until, config: { whatsappClient: 'baileys' }, env: { SESSION_PATH: '/made-up/session', QR_PATH: '/made-up/qr.png' } }),
+    ])) {
+      assert.match(output, /\[session\] \/made-up\/session$/m);
+      assert.match(output, /Starting baileys \d/);
+      assert.match(output, /\[qr file\] \/made-up\/qr\.png$/m);
+      assert.doesNotMatch(output, /whatsapp-web/);
+    }
+    // The ready deadline names the client too.
+    const { output } = await runBot([], { until: /exiting for a clean restart/, env: { WHATSAPP_CLIENT: 'baileys' } });
+    assert.match(output, /baileys=\d/);
+    assert.doesNotMatch(output, /whatsapp-web/);
+  });
+
+  test('an unknown client stops the bot with a clear message', async () => {
+    const { exitCode, output } = await runBot(['ready'],
+      { until: /Starting|events handled/, env: { WHATSAPP_CLIENT: 'made-up' } });
+    assert.equal(exitCode, 1, output);
+    assert.match(output, /Unknown WhatsApp client "made-up".*webjs.*baileys/);
+    assert.doesNotMatch(output, /\[loaded\]/);
+  });
+});
+
+describe('dry run', { concurrency: true }, () => {
+  const both = ['ready', incoming(DAD, 'good morning'), outgoing(ME, 'good morning')];
+
+  test('sends nothing on either reply path, and logs what it would have sent', async () => {
+    const run = env => runBot(both, { config, env, fireTimers: true, until: /(\] (Replied|\[dry run\]) [^]*){2}/ });
+    const [live, dry] = await Promise.all([run({}), run({ DRY_RUN: '1' })]);
+    assert.deepEqual(sentTo(live.output).sort(), [DAD, ME], live.output);
+    assert.deepEqual(sentTo(dry.output), [], dry.output);
+    assert.match(dry.output, /DRY RUN: no WhatsApp message or phone alert will be sent/);
+    for (const chat of [DAD, ME]) {
+      assert.match(dry.output, new RegExp(`^\\[\\d{4}-[^\\]]+\\] \\[dry run\\] Would have sent ".+" to ${chat}\\.$`, 'm'));
+    }
+    assert.doesNotMatch(dry.output, /\] Replied /);
+    assert.deepEqual(Object.keys(dry.state.lastReplyByChat), [DAD]);
+  });
+
+  test('sends no phone alert', async () => {
+    const { output } = await runBot(['qr'],
+      { config: { ntfyTopic: 'made-up-topic' }, env: { DRY_RUN: '1' }, until: /\[events handled\]/ });
+    assert.doesNotMatch(output, /\[alert\]/);
   });
 });
 
