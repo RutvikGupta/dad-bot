@@ -25,6 +25,8 @@ A personal WhatsApp bot that auto-replies **"Good Morning Papa"** when my dad se
 
 **New model order:** 3.5 Flash-Lite → 3.1 Flash-Lite → Helium → Gemma 4 26B → regex. They answered 11, 11, 5 and 2 of 11 hard cases; the rest were "high demand" errors.
 
+**Startup hang, fixed by an upgrade:** `whatsapp-web.js` 1.34.7 signed in but never reached `ready` on two starts in a row. If the page reloads or finishes syncing before the client listens, it waits forever. **1.34.8** checks for that; the next start was ready in 45 s. The VM also swaps heavily while Chrome loads, and reading its 2.9 GB journal at that moment makes it worse: watch the age of `.heartbeat` instead.
+
 **Known gap, now closed:** the bot sat unlinked for 12 days because nobody was told. With `ntfyTopic` set, it sends one phone alert and a daily reminder.
 
 **To relink:** open `/opt/whatsapp-bot/qr.png` (it is replaced about every 20 seconds) and scan it in WhatsApp → Settings → Linked Devices. Backup: `/opt/whatsapp-bot-backup-20261227/` (root-only).
