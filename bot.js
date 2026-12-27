@@ -186,15 +186,25 @@ let qrOpenedOnce = false;
 const READY_TIMEOUT_MS = Number(process.env.READY_TIMEOUT_MS || config.readyTimeoutMs || 4 * 60 * 1000);
 let isReady = false;
 let startupPhase = 'initializing';
-const readyTimer = setTimeout(() => {
+let readyTimer;
+function startReadyDeadline() {
+  clearTimeout(readyTimer);
+  readyTimer = setTimeout(onReadyDeadline, READY_TIMEOUT_MS);
+}
+function onReadyDeadline() {
   if (!isReady) {
     console.error(`Did not reach 'ready' within ${(READY_TIMEOUT_MS / 60000).toFixed(1)} min (phase=${startupPhase}, whatsapp-web.js=${require('whatsapp-web.js/package.json').version}); exiting for a clean restart. Repeated failures require checking client compatibility, not just restarting.`);
     process.exit(1);
   }
-}, READY_TIMEOUT_MS);
+}
+startReadyDeadline();
 
 client.on('qr', async (qr) => {
   startupPhase = 'waiting for QR scan';
+  // Unlinked: only a person can fix this, so wait for the scan instead of restarting under it.
+  // Each new code refreshes the heartbeat; if codes stop coming, the watchdog restarts the bot.
+  clearTimeout(readyTimer);
+  writeHeartbeat();
   console.log('\nScan this QR in WhatsApp -> Settings -> Linked Devices -> Link a Device:\n');
   qrcodeTerminal.generate(qr, { small: true });
   try {
@@ -211,6 +221,11 @@ client.on('qr', async (qr) => {
 
 client.on('authenticated', () => {
   startupPhase = 'authenticated; loading WhatsApp integration';
+  // A fresh scan gets the full deadline to load. The event can repeat after 'ready'; ignore that.
+  if (!isReady) {
+    writeHeartbeat();
+    startReadyDeadline();
+  }
   console.log('Authenticated with WhatsApp.');
 });
 
