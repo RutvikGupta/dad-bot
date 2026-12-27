@@ -1,10 +1,9 @@
-// VM, 27 December 2026 at 04:33 UTC (the hour Dad writes): 11 hard cases, free key, 15 s limit.
-// Answers: 3.5 Flash-Lite 11, 3.1 Flash-Lite 11, Helium 5, Gemma 4 26B 2.
-// Every answer was correct. The rest returned 503/504 "high demand".
-// Neon and Carbon have no free quota. Hydrogen and 3.8 Flash reject minimal thinking.
-// Free quotas are small and per model, so a longer chain adds daily capacity.
+// Strongest first, by the owner's choice: a busy model costs at most one timeout, and the reply waits
+// 2-15 min anyway. On 27 December 2026 at 04:33 UTC (the hour dad writes) the VM's free key got answers
+// to 5 (Helium), 4 (Hydrogen), 11, 11 and 2 of 11 hard cases, all correct; the rest were "high demand".
+// Neon and Carbon have no free quota. Free quotas are per model, so a longer chain adds daily capacity.
 const DEFAULT_MODELS = [
-  'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-helium', 'gemma-4-26b-a4b-it',
+  'gemini-helium', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemma-4-26b-a4b-it',
 ];
 const DEFAULT_MODEL = DEFAULT_MODELS[0];
 
@@ -72,14 +71,17 @@ async function classifyWithGemini(client, body, {
   const localTime = new Intl.DateTimeFormat('en-GB', {
     timeZone: timezone, dateStyle: 'medium', timeStyle: 'short',
   }).format(date);
+  // These reject 'minimal' thinking, so they also need room to think before the answer.
+  const thinksMore = /^gemini-(4-hydrogen|3\.8-flash)$/.test(model);
   const resp = await withTimeout(client.models.generateContent({
     model,
     contents: JSON.stringify({ senderLocalTime: localTime, timezone, message: body }),
     config: {
       systemInstruction: CLASSIFY_PROMPT,
-      maxOutputTokens: 64,
+      maxOutputTokens: thinksMore ? 1024 : 64,
       // Thinking models spend the small output budget on thoughts (Gemma 4 never reaches the answer).
-      ...(/^(gemini-3|gemini-helium$|gemma-4)/.test(model) ? { thinkingConfig: { thinkingLevel: 'minimal' } } : { temperature: 0 }),
+      ...(/^(gemini-3|gemini-helium$|gemini-4-hydrogen$|gemma-4)/.test(model)
+        ? { thinkingConfig: { thinkingLevel: thinksMore ? 'low' : 'minimal' } } : { temperature: 0 }),
       httpOptions: { timeout: timeoutMs },
     },
   }), timeoutMs, 'Gemini classify');
