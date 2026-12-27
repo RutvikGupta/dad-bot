@@ -3,5 +3,6 @@
   "replyMessage": "Good Morning Papa",
   "timezone": "Asia/Kolkata",
   "replyOncePerDay": true,
-  "testMode": false
+  "testMode": false,
+  "ntfyTopic": ""
 }

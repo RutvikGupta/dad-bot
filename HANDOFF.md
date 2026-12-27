@@ -18,9 +18,18 @@ A personal WhatsApp bot that auto-replies **"Good Morning Papa"** when my dad se
 - After the scan, the full 4-minute deadline starts again, so a stalled load still restarts.
 - `test-reliability.js` runs the real `bot.js` against a fake client for these cases.
 
-**Known gap:** nothing tells the owner when the bot is unlinked. It sat unlinked for 12 days.
+**Third fault, now fixed:** about 5 minutes after the relink, WhatsApp began addressing chats by `@lid` IDs. The bot matched only `@c.us`, so dad's next greeting was dropped with no log line. The self-chat test had passed before the switch.
+
+- `chat-identity.js` now resolves the chat to its phone-number ID.
+- The old check used the sender, so messages the owner sent to other people could be taken for the self-chat test and classified. It now checks the chat.
+
+**New model order:** 3.5 Flash-Lite → 3.1 Flash-Lite → Helium → Gemma 4 26B → regex. They answered 11, 11, 5 and 2 of 11 hard cases; the rest were "high demand" errors.
+
+**Known gap, now closed:** the bot sat unlinked for 12 days because nobody was told. With `ntfyTopic` set, it sends one phone alert and a daily reminder.
 
 **To relink:** open `/opt/whatsapp-bot/qr.png` (it is replaced about every 20 seconds) and scan it in WhatsApp → Settings → Linked Devices. Backup: `/opt/whatsapp-bot-backup-20261227/` (root-only).
+
+**After any relink:** test with a message that arrives after the bot's first restart, not only right after the scan.
 
 ## Previous iteration — September 23, 2026
 
@@ -122,7 +131,7 @@ Bot:  (fresh day → replies) → "Good Morning Papa"
 | **Runtime** | Node.js 20 LTS | Matches the whatsapp-web.js client's supported range |
 | **WhatsApp client** | [`whatsapp-web.js`](https://github.com/pedroslopez/whatsapp-web.js) | Most mature unofficial JS client; uses real Chromium to drive WhatsApp Web protocol |
 | **Browser** | Google Chrome stable (apt package) | Replaced Ubuntu's `chromium-browser` (a slow snap); `google-chrome-stable` installs fast and plays nice with Puppeteer |
-| **Intent classification** | Gemma 4 → Gemini 2.5/3.5/3.1 Flash-Lite fallback chain ([@google/genai](https://www.npmjs.com/package/@google/genai)) | Text greetings, multilingual quotes, scripture, affirmations, and blessings; each model attempt bounded, next model on 503/429/timeout |
+| **Intent classification** | 3.5 Flash-Lite → 3.1 Flash-Lite → Helium → Gemma 4 26B fallback chain ([@google/genai](https://www.npmjs.com/package/@google/genai)) | Text greetings, multilingual quotes, scripture, affirmations, and blessings; each model attempt bounded, next model on 503/429/timeout |
 | **Fallback classifier** | Hand-tuned regex (Unicode-aware) | Fires only when every model fails; also accepts quotes and devotional sign-offs in the local morning |
 | **Process manager** | systemd | Auto-restart on crash, boot-persistence, cgroup memory limits |
 | **Host** | GCP e2-micro (Always Free, us-central1-a) | 1 vCPU shared, 1 GB RAM, 30 GB disk, $0/mo forever |
@@ -171,8 +180,8 @@ Bot:  (fresh day → replies) → "Good Morning Papa"
 │                        │                                │
 │                        ▼                                │
 │  ┌────────────────────┐    ┌────────────────────────┐   │
-│  │  Gemma 4 → Gemini  │ OR │  Regex fallback        │   │
-│  │  Flash-Lite chain  │    │  /\b(?:g(?:o{2,}d|ud)? │   │
+│  │  Flash-Lite →      │ OR │  Regex fallback        │   │
+│  │  Helium → Gemma 4  │    │  /\b(?:g(?:o{2,}d|ud)? │   │
 │  │  (@google/genai)   │    │  \s*mornin…             │   │
 │  └────────────────────┘    └────────────────────────┘   │
 │                                                         │
@@ -202,7 +211,7 @@ Bot:  (fresh day → replies) → "Good Morning Papa"
 
 `greeting-classifier.js` is the source of truth for the system prompt. It asks whether “Good Morning Papa” naturally acknowledges the message, covering explicit greetings as well as uplifting quotes, affirmations, and blessings. The message and sender-local timestamp are separate JSON data, not prompt instructions. See the September iteration above for the inclusion/exclusion rules.
 
-Models are tried in order (`DEFAULT_MODELS`; see the September 23 iteration). Gemini 3 and Gemma 4 use minimal thinking; all use a 64-token output budget. Only exact `YES`/`NO` answers are accepted. An API failure, malformed answer, or attempt exceeding 15 seconds moves to the next model. Only after every model fails does the bot use the regex, which matches explicit greetings at any hour and quoted passages or devotional sign-offs in the local morning.
+Models are tried in order (`DEFAULT_MODELS`; see the December 27 iteration). Gemini 3, Helium and Gemma 4 use minimal thinking; all use a 64-token output budget. Only exact `YES`/`NO` answers are accepted. An API failure, malformed answer, or attempt exceeding 15 seconds moves to the next model. Only after every model fails does the bot use the regex, which matches explicit greetings at any hour and quoted passages or devotional sign-offs in the local morning.
 
 ### Once-per-day, per-chat
 
@@ -220,7 +229,7 @@ Dad's chat is capped at one reply per day (in his timezone, `Asia/Kolkata`). My 
 
 ### Self-testing
 
-My own number is set as `testNumber` in config. The bot listens to `message_create` events for outgoing messages whose `from` (chat identifier) equals my self-chat. I send "good morning" variations in WhatsApp's "Message Yourself" chat and the bot replies in that same chat — no risk of accidentally triggering dad's chat.
+My own number is set as `testNumber` in config. The bot listens to `message_create` events for outgoing messages and acts only on those whose chat and sender are both my own number. I send "good morning" variations in WhatsApp's "Message Yourself" chat and the bot replies in that same chat — no risk of accidentally triggering dad's chat.
 
 ### Supervision & memory safety
 
@@ -376,16 +385,22 @@ Why nothing recovered it sooner — all three nets were blind to "alive but not 
 
 ```
 ~/whatsapp-goodmorning-bot/
-├── bot.js                          # main bot logic (~220 lines)
+├── bot.js                          # main bot logic
+├── greeting-classifier.js          # Gemini prompt, model chain, regex fallback
+├── connection-health.js            # live WhatsApp state probe
+├── chat-identity.js                # resolves @lid chats to phone-number IDs
+├── unlink-alert.js                 # ntfy phone alert when unlinked
 ├── package.json                    # deps: whatsapp-web.js, @google/genai, qrcode-terminal, qrcode
 ├── package-lock.json
 ├── config.json                     # dadNumber, testNumber, replyMessage, tz, geminiApiKey (gitignored)
 ├── config.example.json             # template with placeholders
-├── state.json                      # { lastReplyByChat: { "<chatId>": "YYYY-MM-DD" } }
+├── state.json                      # { lastReplyByChat: { "<chatId>": "YYYY-MM-DD" }, unlinkAlertAt? }
 ├── .wwebjs_auth/                   # WhatsApp session (gitignored)
 ├── .gitignore
 ├── README.md                       # (this file)
 ├── test-gemini-classifier.js       # standalone Gemini accuracy harness
+├── test-reliability.js             # offline tests (npm test)
+├── test-unlink-alert.js            # offline tests (npm test)
 ├── qr.png                          # auto-generated on first link
 ├── Dockerfile                      # (unused in final deploy; kept for portability)
 ├── docker-compose.yml              # (unused; alternate local-run path)
@@ -447,13 +462,13 @@ vim ~/whatsapp-goodmorning-bot/bot.js
 
 # Upload all runtime modules + dependency manifests:
 scp -i ~/.ssh/whatsapp_bot_oracle bot.js greeting-classifier.js connection-health.js \
-  package.json package-lock.json rutvik@<VM_PUBLIC_IP>:/tmp/
+  chat-identity.js unlink-alert.js package.json package-lock.json rutvik@<VM_PUBLIC_IP>:/tmp/
 ssh -i ~/.ssh/whatsapp_bot_oracle rutvik@<VM_PUBLIC_IP> \
   'set -e
    sudo systemctl stop whatsapp-bot-watchdog.timer
    trap "sudo systemctl start whatsapp-bot; sudo systemctl start whatsapp-bot-watchdog.timer" EXIT
    sudo systemctl stop whatsapp-bot
-   for f in bot.js greeting-classifier.js connection-health.js package.json package-lock.json; do
+   for f in bot.js greeting-classifier.js connection-health.js chat-identity.js unlink-alert.js package.json package-lock.json; do
      sudo install -o botuser -g botuser -m 644 "/tmp/$f" "/opt/whatsapp-bot/$f"
    done
    cd /opt/whatsapp-bot
@@ -572,7 +587,7 @@ Accepted false positives (bounded by once-per-day cap): `tomorrow morning let's 
 
 If you're an AI agent asked to make changes here:
 
-1. **Start by reading `bot.js` end-to-end.** It's ~220 lines and self-contained.
+1. **Start by reading `bot.js` end-to-end.** Then read the local modules it requires.
 2. **The bot is running on a remote VM.** Local changes only reach it via the scp + restart flow documented above. Don't assume `npm start` locally affects production.
 3. **Config contains a secret** (`geminiApiKey`). Don't commit it, don't log it, don't share it in Slack messages. Config file is `chmod 600` on the VM.
 4. **Session data lives in `.wwebjs_auth/`.** Don't delete unless you intend to re-link WhatsApp. The session is tied to a single WhatsApp account; a second bot instance using the same session will be kicked out.

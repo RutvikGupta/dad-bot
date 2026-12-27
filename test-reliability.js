@@ -1,4 +1,4 @@
-const { test } = require('node:test');
+const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
 const { checkConnection } = require('./connection-health');
 const {
@@ -88,19 +88,44 @@ test('regex fallback accepts quotes and devotional sign-offs only in the local m
 });
 
 // Runs the real bot.js against a fake WhatsApp client that emits the given events, then goes quiet.
+// An event is a lifecycle event name or a message. `lookups` lists what successive lookups of a @lid
+// give (a phone ID, 'throw' or 'hang'; the last one repeats).
 // Resolves with its exit code, or 'still running' if it outlives the ready deadline several times over.
-async function runBot(events) {
+// With `until`, stops as soon as the output matches it and also resolves with the output and state.
+// `state` is what state.json holds at the start. fetch is faked: each call prints "[alert] <url>".
+// "[events handled]" prints after the events and any work that needs no timer.
+async function runBot(events, { config = {}, lookups = {}, state: savedState, until } = {}) {
   const deadlineMs = 300;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-startup-test-'));
   try {
     const file = name => path.join(dir, name);
-    fs.writeFileSync(file('config.json'), JSON.stringify({ dadNumber: '15551234567', replyMessage: 'Good Morning Papa' }));
+    fs.writeFileSync(file('config.json'), JSON.stringify({ dadNumber: '15551234567', replyMessage: 'Good Morning Papa', ...config }));
+    if (savedState) fs.writeFileSync(file('state.json'), JSON.stringify(savedState));
     fs.writeFileSync(file('stub.js'), `
 const Module = require('module');
 const load = Module._load;
+const lookups = ${JSON.stringify(lookups)};
+globalThis.fetch = async url => { console.log('[alert]', url); return { ok: true, status: 200 }; };
 class Client extends require('events') {
-  async initialize() { for (const e of ${JSON.stringify(events)}) this.emit(e, 'x'); }
+  async initialize() {
+    for (const e of ${JSON.stringify(events)}) {
+      if (typeof e === 'string') { this.emit(e, 'x'); continue; }
+      // As in whatsapp-web.js: every message is created, and only an incoming one is also a 'message'.
+      const message = { ...e, reply: async text => console.log('[sent]', e.fromMe ? e.to : e.from, text) };
+      this.emit('message_create', message);
+      if (!e.fromMe) this.emit('message', message);
+    }
+    setImmediate(() => console.log('[events handled]'));
+  }
   async getState() { return 'CONNECTED'; }
+  async sendMessage(chatId, text) { console.log('[sent]', chatId, text); }
+  async getContactLidAndPhone([lid]) {
+    console.log('[lookup]', lid);
+    const answer = lookups[lid].length > 1 ? lookups[lid].shift() : lookups[lid][0];
+    if (answer === 'throw') throw new Error('Evaluation failed for ' + lid);
+    if (answer === 'hang') return new Promise(() => {});
+    return [{ lid, pn: answer }];
+  }
 }
 Module._load = function (name, ...rest) {
   if (name === 'whatsapp-web.js') return { Client, LocalAuth: class {} };
@@ -108,22 +133,30 @@ Module._load = function (name, ...rest) {
   return load.call(this, name, ...rest);
 };`);
     const child = spawn(process.execPath, ['-r', file('stub.js'), path.join(__dirname, 'bot.js')], {
-      stdio: 'ignore',
+      stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, CONFIG_PATH: file('config.json'), STATE_PATH: file('state.json'),
-        HEARTBEAT_PATH: file('heartbeat'), READY_TIMEOUT_MS: String(deadlineMs), GEMINI_API_KEY: '' },
+        HEARTBEAT_PATH: file('heartbeat'), READY_TIMEOUT_MS: String(deadlineMs), GEMINI_API_KEY: '',
+        LOOKUP_TIMEOUT_MS: '100' },
     });
+    let output = '';
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output += chunk; });
     let exitCode;
-    const exited = new Promise(resolve => child.once('exit', code => { exitCode = code; resolve(); }));
+    const exited = new Promise(resolve => child.once('close', code => { exitCode = code; resolve(); }));
     // The heartbeat marks the events as handled, so slow startup does not eat into the watch window.
-    const giveUpAt = Date.now() + 60000;
-    while (exitCode === undefined && !fs.existsSync(file('heartbeat')) && Date.now() < giveUpAt) await sleep(50);
-    await Promise.race([exited, sleep(deadlineMs * 5)]);
+    const handled = () => (until ? until.test(output) : fs.existsSync(file('heartbeat')));
+    const giveUpAt = Date.now() + (until ? 10000 : 60000);
+    while (exitCode === undefined && !handled() && Date.now() < giveUpAt) await sleep(50);
+    if (!until) await Promise.race([exited, sleep(deadlineMs * 5)]);
     if (exitCode === undefined) {
       child.kill('SIGKILL');
       await exited;
       exitCode = 'still running';
     }
-    return { exitCode, heartbeat: fs.existsSync(file('heartbeat')) };
+    const heartbeat = fs.existsSync(file('heartbeat'));
+    if (!until) return { exitCode, heartbeat };
+    const state = fs.existsSync(file('state.json'))
+      ? JSON.parse(fs.readFileSync(file('state.json'), 'utf8')) : { lastReplyByChat: {} };
+    return { exitCode, output, state };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -140,6 +173,132 @@ test('an unlinked bot waits for the QR scan, but a stalled startup still restart
   assert.deepEqual(stalled, { exitCode: 1, heartbeat: false });
   assert.deepEqual(stalledAfterScan, { exitCode: 1, heartbeat: true });
   assert.deepEqual(ready, { exitCode: 'still running', heartbeat: true });
+});
+
+// Made-up IDs: each person has a phone ID and the private @lid ID WhatsApp now addresses chats by.
+const ME = '15557654321@c.us';
+const DAD = '15551234567@c.us';
+const FRIEND = '15550001111@c.us';
+const ME_LID = '100000000000001@lid';
+const DAD_LID = '100000000000002@lid';
+const FRIEND_LID = '100000000000003@lid';
+const GROUP = '100000000000004@g.us';
+const lookups = { [ME_LID]: [ME], [DAD_LID]: [DAD], [FRIEND_LID]: [FRIEND] };
+const config = { testNumber: '15557654321' };
+
+const incoming = (chat, body) => ({ id: { remote: chat }, fromMe: false, from: chat, to: ME, body });
+const outgoing = (chat, body, from = ME) => ({ id: { remote: chat }, fromMe: true, from, to: chat, body });
+const sentTo = output => [...output.matchAll(/^\[sent\] (\S+)/gm)].map(match => match[1]);
+const lookupCount = (output, lid) => output.split(`[lookup] ${lid}\n`).length - 1;
+// Messages are handled in order, so the instant reply to this one means all before it were handled.
+const lastSelfGreeting = outgoing(ME_LID, 'good morning');
+
+describe('chats that WhatsApp addresses by a private ID', { concurrency: true }, () => {
+  test("dad's greeting from an @lid chat is matched and counts for today under his phone ID", async () => {
+    const first = { ...incoming(DAD_LID, 'good morning'), id: { remote: { _serialized: DAD_LID } } };
+    const { output, state } = await runBot(['ready', first, incoming(DAD_LID, 'good morning')],
+      { config, lookups, until: /Already replied/ });
+    assert.ok(output.includes(`[scheduled] ${DAD}`), output);
+    assert.ok(output.includes(`Already replied in ${DAD} today`), output);
+    assert.deepEqual(Object.keys(state.lastReplyByChat), [DAD]);
+    assert.equal(lookupCount(output, DAD_LID), 1);
+  });
+
+  test('the same greeting from an @c.us chat still works, with no lookup', async () => {
+    const { output, state } = await runBot(['ready', incoming(DAD, 'good morning')],
+      { config, until: /\[scheduled\]/ });
+    assert.ok(output.includes(`[scheduled] ${DAD}`), output);
+    assert.deepEqual(Object.keys(state.lastReplyByChat), [DAD]);
+    assert.doesNotMatch(output, /\[lookup\]/);
+  });
+
+  test('a greeting in my self-chat gets an instant reply in that chat, in each ID form', async () => {
+    const { output } = await runBot(
+      ['ready', outgoing(ME_LID, 'good morning'), outgoing(ME_LID, 'gm', ME_LID), outgoing(ME, 'good morning')],
+      { config, lookups, until: /(\[sent\][^]*){3}/ });
+    assert.deepEqual(sentTo(output), [ME_LID, ME_LID, ME]);
+  });
+
+  test('what I send to dad or a stranger is never classified, logged or answered', async () => {
+    const { output } = await runBot(['ready', outgoing(DAD_LID, 'good morning private-one'),
+      outgoing(FRIEND_LID, 'good morning private-two'), lastSelfGreeting], { config, lookups, until: /\[sent\]/ });
+    assert.doesNotMatch(output, /private-/);
+    assert.equal(sentTo(output).length, 1, output);
+  });
+
+  test('a test number that is not mine does not expose what I send there', async () => {
+    const { output } = await runBot(
+      ['ready', outgoing(FRIEND_LID, 'good morning private-three'), incoming(DAD, 'good morning')],
+      { config: { testNumber: '15550001111' }, lookups, until: /\[scheduled\]/ });
+    assert.doesNotMatch(output, /private-|\[sent\]/);
+  });
+
+  test("a stranger's greeting and a group greeting are ignored", async () => {
+    const group = { ...incoming(GROUP, 'good morning private-group'), author: DAD_LID };
+    const { output, state } = await runBot(
+      ['ready', incoming(FRIEND_LID, 'good morning private-stranger'), group, lastSelfGreeting],
+      { config, lookups, until: /\[sent\]/ });
+    assert.doesNotMatch(output, /private-|\[scheduled\]/);
+    assert.equal(sentTo(output).length, 1, output);
+    assert.deepEqual(state.lastReplyByChat, {});
+  });
+
+  test('a lookup that fails once and then works still matches', async () => {
+    const { output } = await runBot(['ready', incoming(DAD_LID, 'good morning')],
+      { config, lookups: { [DAD_LID]: ['throw', DAD] }, until: /\[scheduled\]/ });
+    assert.ok(output.includes(`[scheduled] ${DAD}`), output);
+    assert.equal(lookupCount(output, DAD_LID), 2);
+  });
+
+  test('a lookup that never works warns once, without the ID or text, and blocks nothing', async () => {
+    const { exitCode, output } = await runBot(['ready', incoming(DAD_LID, 'good morning private-hung'),
+      incoming(FRIEND_LID, 'good morning private-failed'), incoming(DAD, 'good morning')],
+    { config, lookups: { [DAD_LID]: ['hang'], [FRIEND_LID]: ['throw'] }, until: /\[scheduled\]/ });
+    assert.equal(exitCode, 'still running');
+    assert.ok(output.includes(`[scheduled] ${DAD}`), output);
+    const warnings = output.split('\n').filter(line => line.includes('look up'));
+    assert.equal(warnings.length, 2, output);
+    assert.doesNotMatch(warnings.join(), /@|\d{6}/);
+    assert.doesNotMatch(output, /private-|Evaluation failed/);
+  });
+});
+
+describe('the phone alert when WhatsApp unlinks the bot', { concurrency: true }, () => {
+  const config = { ntfyTopic: 'made-up-topic' };
+  const until = /\[events handled\]/;
+  const alerts = output => [...output.matchAll(/^\[alert\] (\S+)/gm)].map(match => match[1]);
+  const hourAgo = () => Date.now() - 60 * 60 * 1000;
+
+  test('several QR codes send one alert and save the time, keeping an old-format state', async () => {
+    const startedAt = Date.now();
+    const { output, state } = await runBot(['qr', 'qr', 'qr'],
+      { config, state: { lastReplyDate: '2026-01-01' }, until });
+    assert.deepEqual(alerts(output), ['https://ntfy.sh/made-up-topic']);
+    assert.ok(state.unlinkAlertAt >= startedAt, JSON.stringify(state));
+    assert.deepEqual(state.lastReplyByChat, { [DAD]: '2026-01-01' });
+  });
+
+  test('a saved time from an hour ago sends none, and survives recording a reply', async () => {
+    const unlinkAlertAt = hourAgo();
+    const { output, state } = await runBot(['qr', incoming(DAD, 'good morning')],
+      { config, state: { lastReplyByChat: {}, unlinkAlertAt }, until });
+    assert.deepEqual(alerts(output), []);
+    assert.deepEqual(Object.keys(state.lastReplyByChat), [DAD]);
+    assert.equal(state.unlinkAlertAt, unlinkAlertAt);
+  });
+
+  test('ready clears the saved time and keeps lastReplyByChat', async () => {
+    const lastReplyByChat = { [DAD]: '2026-01-01' };
+    const { state } = await runBot(['ready'],
+      { config, state: { lastReplyByChat, unlinkAlertAt: hourAgo() }, until });
+    assert.deepEqual(state, { lastReplyByChat });
+  });
+
+  test('without ntfyTopic nothing is sent', async () => {
+    const { output, state } = await runBot(['qr'], { until });
+    assert.deepEqual(alerts(output), []);
+    assert.deepEqual(state, { lastReplyByChat: {} });
+  });
 });
 
 test('Linux watchdog recovers missing/stale heartbeats and respects startup/restart grace', {

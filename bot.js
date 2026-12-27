@@ -8,6 +8,8 @@ const {
   DEFAULT_TRIGGER_PATTERN, classifyWithFallback, resolveModels, matchesRegexFallback,
 } = require('./greeting-classifier');
 const { checkConnection } = require('./connection-health');
+const { rawChatId, resolveChatId } = require('./chat-identity');
+const { createUnlinkAlert } = require('./unlink-alert');
 
 const CONFIG_PATH = process.env.CONFIG_PATH || path.join(__dirname, 'config.json');
 const STATE_PATH = process.env.STATE_PATH || path.join(__dirname, 'state.json');
@@ -90,7 +92,7 @@ function loadState() {
     if (raw && typeof raw.lastReplyDate === 'string' && !raw.lastReplyByChat) {
       return { lastReplyByChat: { [dadChatId]: raw.lastReplyDate } };
     }
-    return { lastReplyByChat: (raw && raw.lastReplyByChat) || {} };
+    return { ...raw, lastReplyByChat: (raw && raw.lastReplyByChat) || {} };
   } catch {
     return { lastReplyByChat: {} };
   }
@@ -109,6 +111,12 @@ function recordReply(chatId, today) {
   state.lastReplyByChat[chatId] = today;
   saveState(state);
 }
+
+const unlinkAlert = createUnlinkAlert({
+  topic: config.ntfyTopic,
+  loadAlertAt: () => loadState().unlinkAlertAt,
+  saveAlertAt: ms => saveState({ ...loadState(), unlinkAlertAt: ms }),
+});
 
 // Liveness heartbeat: an external systemd watchdog restarts the bot if this file goes stale,
 // which catches event-loop freezes (e.g. the OOM/swap thrash that silently wedged the box before
@@ -205,6 +213,7 @@ client.on('qr', async (qr) => {
   // Each new code refreshes the heartbeat; if codes stop coming, the watchdog restarts the bot.
   clearTimeout(readyTimer);
   writeHeartbeat();
+  void unlinkAlert.unlinked();
   console.log('\nScan this QR in WhatsApp -> Settings -> Linked Devices -> Link a Device:\n');
   qrcodeTerminal.generate(qr, { small: true });
   try {
@@ -242,6 +251,7 @@ client.on('ready', () => {
   isReady = true;
   startupPhase = 'ready';
   clearTimeout(readyTimer);
+  unlinkAlert.linked();
   console.log(`Bot ready. Monitoring chats: ${[...monitoredChats].join(', ')}. replyOncePerDay=${replyOncePerDay}.`);
   void refreshHealth();
 });
@@ -253,11 +263,12 @@ client.on('disconnected', (reason) => {
 });
 
 async function handleCandidate(message, { viaSelf }) {
-  // In whatsapp-web.js, message.from is always the chat's WID (chat partner's @c.us, or your own @c.us for self-chat)
-  // regardless of direction. message.to for self-chat is sometimes a @lid (Linked ID), so don't rely on it.
-  const chatId = message.from;
+  // message.from is the sender, not the chat: for anything I send it is me. chatId is the chat's
+  // phone-number ID, which the config and state.json use; rawChatId(message) is where replies go.
+  const chatId = await resolveChatId(client, message);
   if (!monitoredChats.has(chatId)) return;
-  if (message.fromMe && !viaSelf) return;
+  // Self-chat only: the chat is the test number and the sender is that same chat, under either ID.
+  if (viaSelf && (chatId !== testChatId || ![chatId, rawChatId(message)].includes(message.from))) return;
 
   // Self-loop guard: skip the bot's own reply echoes. Previously the once-per-day guard caught this,
   // but self-chat now bypasses once-per-day so we need explicit protection.
@@ -301,7 +312,7 @@ async function handleCandidate(message, { viaSelf }) {
     setTimeout(async () => {
       try {
         if (viaSelf) {
-          await client.sendMessage(chatId, replyText);
+          await client.sendMessage(rawChatId(message), replyText);
         } else {
           await message.reply(replyText);
         }
@@ -324,16 +335,15 @@ function enqueueCandidate(message, options) {
     .catch(err => console.error('Failed to handle message:', err));
 }
 
-client.on('message', (message) => enqueueCandidate(message, { viaSelf: false }));
+client.on('message', (message) => {
+  if (!message.fromMe) enqueueCandidate(message, { viaSelf: false });
+});
 
-// For self-testing: listen to outgoing messages but ONLY in the user's self-chat.
-// Filter by message.from (chat ID); self-chat's `from` is user's own @c.us, dad-chat's `from` is dad's @c.us.
-// This correctly excludes messages the user sends TO dad (message.from would be dadChatId, not testChatId).
+// For self-testing: outgoing messages, acted on ONLY in the user's self-chat. Every message the user
+// sends arrives here, including those to dad; handleCandidate drops them by the chat's ID.
 if (testChatId) {
   client.on('message_create', (message) => {
-    if (!message.fromMe) return;
-    if (message.from !== testChatId) return;
-    enqueueCandidate(message, { viaSelf: true });
+    if (message.fromMe) enqueueCandidate(message, { viaSelf: true });
   });
 }
 

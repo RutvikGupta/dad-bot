@@ -1,10 +1,10 @@
-// Tried in order; the next model is used when one errors, times out, or returns junk. Ordered by
-// observed availability: in September 2026 gemini-3.1-flash-lite returned 503 "high demand" (or took
-// 10-30s) on most requests, including 4 of 5 mornings, while Gemma 4 answered in <1s with a generous
-// free quota. Gemini free-tier quotas are per model and small (gemini-2.5-flash-lite: 10/min, 20/day),
-// so a longer chain is also more total daily capacity.
+// VM, 27 December 2026 at 04:33 UTC (the hour Dad writes): 11 hard cases, free key, 15 s limit.
+// Answers: 3.5 Flash-Lite 11, 3.1 Flash-Lite 11, Helium 5, Gemma 4 26B 2.
+// Every answer was correct. The rest returned 503/504 "high demand".
+// Neon and Carbon have no free quota. Hydrogen and 3.8 Flash reject minimal thinking.
+// Free quotas are small and per model, so a longer chain adds daily capacity.
 const DEFAULT_MODELS = [
-  'gemma-4-26b-a4b-it', 'gemini-2.5-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-helium', 'gemma-4-26b-a4b-it',
 ];
 const DEFAULT_MODEL = DEFAULT_MODELS[0];
 
@@ -79,7 +79,7 @@ async function classifyWithGemini(client, body, {
       systemInstruction: CLASSIFY_PROMPT,
       maxOutputTokens: 64,
       // Thinking models spend the small output budget on thoughts (Gemma 4 never reaches the answer).
-      ...(/^(gemini-3|gemma-4)/.test(model) ? { thinkingConfig: { thinkingLevel: 'minimal' } } : { temperature: 0 }),
+      ...(/^(gemini-3|gemini-helium$|gemma-4)/.test(model) ? { thinkingConfig: { thinkingLevel: 'minimal' } } : { temperature: 0 }),
       httpOptions: { timeout: timeoutMs },
     },
   }), timeoutMs, 'Gemini classify');

@@ -8,7 +8,7 @@ Runs on a free GCP VM, classifies messages with Gemini (falls back to regex if G
 
 - **Node.js 20** + [`whatsapp-web.js`](https://github.com/pedroslopez/whatsapp-web.js) (drives headless Chrome to WhatsApp Web)
 - **Google Chrome stable** (not Ubuntu's snap chromium — it's slow and buggy with Puppeteer)
-- **Gemma 4 / Gemini Flash-Lite** via [`@google/genai`](https://www.npmjs.com/package/@google/genai) for text intent classification, falling through a chain of models when one is overloaded; Unicode-aware regex as last resort
+- **Gemini 3.5 and 3.1 Flash-Lite, Helium, then Gemma 4** via [`@google/genai`](https://www.npmjs.com/package/@google/genai) for text intent classification, falling through a chain of models when one is overloaded; Unicode-aware regex as last resort
 - **systemd** for auto-restart, live WhatsApp health checks, daily restart, and cgroup memory caps (`MemoryMax=800M`)
 - **GCP e2-micro** (Always Free, Ubuntu 22.04) — $0/month
 
@@ -44,9 +44,12 @@ See **[HANDOFF.md](./HANDOFF.md)** for the full setup walkthrough: GCP VM creati
   "timezone": "Asia/Kolkata",           // IANA tz for "today" rollover
   "replyOncePerDay": true,
   "geminiApiKey": "AIza...",            // omit to force regex-only
-  "geminiModel": "gemma-4-26b-a4b-it"   // optional: model(s) to try first; the default chain stays as fallback
+  "geminiModel": "gemini-3.5-flash-lite", // optional: model(s) to try first; the default chain stays as fallback
+  "ntfyTopic": ""                       // optional: ntfy.sh topic for a phone alert when WhatsApp unlinks the bot
 }
 ```
+
+For `ntfyTopic`, pick a long random name: anyone who knows it can read the alerts.
 
 ## Caveats
 

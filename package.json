@@ -5,7 +5,7 @@
   "main": "bot.js",
   "scripts": {
     "start": "node bot.js",
-    "test": "node --test test-reliability.js",
+    "test": "node --test test-reliability.js test-unlink-alert.js",
     "test:classifier": "node test-gemini-classifier.js"
   },
   "engines": {
