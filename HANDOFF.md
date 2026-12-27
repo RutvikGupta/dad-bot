@@ -23,7 +23,7 @@ A personal WhatsApp bot that auto-replies **"Good Morning Papa"** when my dad se
 - `chat-identity.js` now resolves the chat to its phone-number ID.
 - The old check used the sender, so messages the owner sent to other people could be taken for the self-chat test and classified. It now checks the chat.
 
-**New model order, strongest first (owner's choice):** Helium → 4 Hydrogen → 3.5 Flash-Lite → 3.1 Flash-Lite → Gemma 4 26B → regex. They answered 5, 4, 11, 11 and 2 of 11 hard cases, all correctly; the rest were "high demand" errors. A busy model costs at most 15 s, and dad's reply waits 2–15 min anyway.
+**New model order, strongest first (owner's choice):** Helium → 4 Hydrogen → 3.5 Flash-Lite → regex. They answered 5, 4 and 11 of 11 hard cases, all correctly; the rest were "high demand" errors. A busy model costs at most 15 s, and dad's reply waits 2–15 min anyway.
 
 **Startup hang, fixed by an upgrade:** `whatsapp-web.js` 1.34.7 signed in but never reached `ready` on two starts in a row. If the page reloads or finishes syncing before the client listens, it waits forever. **1.34.8** checks for that; the next start was ready in 45 s. The VM also swaps heavily while Chrome loads, and reading its 2.9 GB journal at that moment makes it worse: watch the age of `.heartbeat` instead.
 
@@ -133,7 +133,7 @@ Bot:  (fresh day → replies) → "Good Morning Papa"
 | **Runtime** | Node.js 20 LTS | Matches the whatsapp-web.js client's supported range |
 | **WhatsApp client** | [`whatsapp-web.js`](https://github.com/pedroslopez/whatsapp-web.js) | Most mature unofficial JS client; uses real Chromium to drive WhatsApp Web protocol |
 | **Browser** | Google Chrome stable (apt package) | Replaced Ubuntu's `chromium-browser` (a slow snap); `google-chrome-stable` installs fast and plays nice with Puppeteer |
-| **Intent classification** | Helium → 4 Hydrogen → 3.5 → 3.1 Flash-Lite → Gemma 4 26B fallback chain ([@google/genai](https://www.npmjs.com/package/@google/genai)) | Text greetings, multilingual quotes, scripture, affirmations, and blessings; each model attempt bounded, next model on 503/429/timeout |
+| **Intent classification** | Helium → 4 Hydrogen → 3.5 Flash-Lite fallback chain ([@google/genai](https://www.npmjs.com/package/@google/genai)) | Text greetings, multilingual quotes, scripture, affirmations, and blessings; each model attempt bounded, next model on 503/429/timeout |
 | **Fallback classifier** | Hand-tuned regex (Unicode-aware) | Fires only when every model fails; also accepts quotes and devotional sign-offs in the local morning |
 | **Process manager** | systemd | Auto-restart on crash, boot-persistence, cgroup memory limits |
 | **Host** | GCP e2-micro (Always Free, us-central1-a) | 1 vCPU shared, 1 GB RAM, 30 GB disk, $0/mo forever |

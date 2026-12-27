@@ -1,9 +1,9 @@
 // Strongest first, by the owner's choice: a busy model costs at most one timeout, and the reply waits
 // 2-15 min anyway. On 27 December 2026 at 04:33 UTC (the hour dad writes) the VM's free key got answers
-// to 5 (Helium), 4 (Hydrogen), 11, 11 and 2 of 11 hard cases, all correct; the rest were "high demand".
-// Neon and Carbon have no free quota. Free quotas are per model, so a longer chain adds daily capacity.
+// to 5 (Helium), 4 (Hydrogen) and 11 (Flash-Lite) of 11 hard cases, all correct; the rest were "high
+// demand". Neon and Carbon have no free quota. The regex below is the last resort.
 const DEFAULT_MODELS = [
-  'gemini-helium', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemma-4-26b-a4b-it',
+  'gemini-helium', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite',
 ];
 const DEFAULT_MODEL = DEFAULT_MODELS[0];
 
